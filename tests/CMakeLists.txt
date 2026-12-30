@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 project(BW16BLETouchHostTests LANGUAGES CXX)
 enable_testing()
-foreach(test reconnect paths ble_state)
+foreach(test reconnect paths ble_state async_easing)
     add_executable(${test} ${test}.cpp ../src/BW16BLETouch.cpp)
     target_include_directories(${test} PRIVATE fakes ../src)
     target_compile_features(${test} PRIVATE cxx_std_11)

@@ -7,6 +7,9 @@
 class BW16BLETouch {
 public:
     enum class Units { Hid, Pixels };
+    enum class Easing : uint8_t { Linear, EaseInOut, EaseIn, EaseOut };
+
+    static constexpr size_t maxAsyncPathPoints = 16;
 
     // travelMs is measured from the preceding point; the first point uses zero.
     // holdMs keeps the finger down at this point after arrival.
@@ -52,14 +55,45 @@ public:
     static bool doubleTap(int32_t x, int32_t y, uint16_t intervalMs = 120, Units units = Units::Hid);
     static bool longPress(int32_t x, int32_t y, uint16_t holdMs = 800, Units units = Units::Hid);
     static bool swipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                      uint16_t durationMs = 400, uint16_t steps = 20, Units units = Units::Hid);
+                      uint16_t durationMs = 400, uint16_t steps = 20,
+                      Units units = Units::Hid, Easing easing = Easing::Linear);
     static bool longPressDrag(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                               uint16_t holdMs = 800, uint16_t durationMs = 400,
-                              uint16_t steps = 20, Units units = Units::Hid);
+                              uint16_t steps = 20, Units units = Units::Hid,
+                              Easing easing = Easing::Linear);
     // Validates the complete path before pressing. The array must stay valid
     // and unchanged until the call returns. At least two points are required.
     static bool swipePath(const PathPoint* points, size_t count,
-                          uint16_t stepsPerSegment = 20, Units units = Units::Hid);
+                          uint16_t stepsPerSegment = 20, Units units = Units::Hid,
+                          Easing easing = Easing::Linear);
+
+    // Non-blocking gestures. Drive them by calling update() regularly in loop().
+    static bool startTap(int32_t x, int32_t y, uint16_t holdMs = 60, Units units = Units::Hid);
+    static bool startDoubleTap(int32_t x, int32_t y, uint16_t intervalMs = 120,
+                               Units units = Units::Hid);
+    static bool startLongPress(int32_t x, int32_t y, uint16_t holdMs = 800,
+                               Units units = Units::Hid);
+    static bool startSwipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                           uint16_t durationMs = 400, uint16_t steps = 20,
+                           Units units = Units::Hid, Easing easing = Easing::Linear);
+    static bool startLongPressDrag(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                   uint16_t holdMs = 800, uint16_t durationMs = 400,
+                                   uint16_t steps = 20, Units units = Units::Hid,
+                                   Easing easing = Easing::Linear);
+    // Copies up to maxAsyncPathPoints mapped waypoints internally; the caller's
+    // array need not outlive the call. At least two points are required.
+    static bool startSwipePath(const PathPoint* points, size_t count,
+                               uint16_t stepsPerSegment = 20, Units units = Units::Hid,
+                               Easing easing = Easing::Linear);
+
+    // Advances any active non-blocking gesture and BLE link housekeeping.
+    // Returns true while a gesture remains in progress.
+    static bool update();
+    // Cancels an active non-blocking gesture, releasing any active contact.
+    // Returns true if an active gesture was cancelled, false when idle.
+    static bool cancel();
+    // True while a non-blocking gesture is in progress on the active BLE link.
+    static bool isBusy();
 
     static bool pressPixel(int32_t x, int32_t y) { return press(x, y, Units::Pixels); }
     static bool moveToPixel(int32_t x, int32_t y) { return moveTo(x, y, Units::Pixels); }
@@ -73,16 +107,42 @@ public:
         return longPress(x, y, holdMs, Units::Pixels);
     }
     static bool swipePixel(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                           uint16_t durationMs = 400, uint16_t steps = 20) {
-        return swipe(x1, y1, x2, y2, durationMs, steps, Units::Pixels);
+                           uint16_t durationMs = 400, uint16_t steps = 20,
+                           Easing easing = Easing::Linear) {
+        return swipe(x1, y1, x2, y2, durationMs, steps, Units::Pixels, easing);
     }
     static bool longPressDragPixel(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                                    uint16_t holdMs = 800, uint16_t durationMs = 400,
-                                   uint16_t steps = 20) {
-        return longPressDrag(x1, y1, x2, y2, holdMs, durationMs, steps, Units::Pixels);
+                                   uint16_t steps = 20, Easing easing = Easing::Linear) {
+        return longPressDrag(x1, y1, x2, y2, holdMs, durationMs, steps, Units::Pixels, easing);
     }
     static bool swipePathPixel(const PathPoint* points, size_t count,
-                               uint16_t stepsPerSegment = 20) {
-        return swipePath(points, count, stepsPerSegment, Units::Pixels);
+                               uint16_t stepsPerSegment = 20,
+                               Easing easing = Easing::Linear) {
+        return swipePath(points, count, stepsPerSegment, Units::Pixels, easing);
+    }
+    static bool startTapPixel(int32_t x, int32_t y, uint16_t holdMs = 60) {
+        return startTap(x, y, holdMs, Units::Pixels);
+    }
+    static bool startDoubleTapPixel(int32_t x, int32_t y, uint16_t intervalMs = 120) {
+        return startDoubleTap(x, y, intervalMs, Units::Pixels);
+    }
+    static bool startLongPressPixel(int32_t x, int32_t y, uint16_t holdMs = 800) {
+        return startLongPress(x, y, holdMs, Units::Pixels);
+    }
+    static bool startSwipePixel(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                uint16_t durationMs = 400, uint16_t steps = 20,
+                                Easing easing = Easing::Linear) {
+        return startSwipe(x1, y1, x2, y2, durationMs, steps, Units::Pixels, easing);
+    }
+    static bool startLongPressDragPixel(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                        uint16_t holdMs = 800, uint16_t durationMs = 400,
+                                        uint16_t steps = 20, Easing easing = Easing::Linear) {
+        return startLongPressDrag(x1, y1, x2, y2, holdMs, durationMs, steps, Units::Pixels, easing);
+    }
+    static bool startSwipePathPixel(const PathPoint* points, size_t count,
+                                    uint16_t stepsPerSegment = 20,
+                                    Easing easing = Easing::Linear) {
+        return startSwipePath(points, count, stepsPerSegment, Units::Pixels, easing);
     }
 };
