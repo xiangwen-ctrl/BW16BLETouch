@@ -15,3 +15,5 @@ On hardware, hold a contact, disconnect the host without calling the library's `
 The `paths` executable checks complete-path validation before pressing, initial/intermediate/final holds, report timestamps, continuous contact, reverse segments, Pixel shortcuts with rotation, legacy swipe equivalence, and disconnects during each gesture phase.
 
 The `ble_state` executable checks HOGP advertising/security defaults, battery level setup, `isAuthenticated()`, `isReady()` (both live CCCD callbacks and bonded CCCD restoration), `connIntervalMs()`, `requestConnInterval()` parameter bounds, automatic low-latency negotiation with retry backoff, `bondCount()`, `clearBonds()`, and 10 consecutive `end()` → `begin()` lifecycle cycles.
+
+The `async_easing` executable checks all four easing curves (`Linear`, `EaseInOut`, `EaseIn`, `EaseOut`), exact frame and timestamp equivalence between blocking and non-blocking `start*` + `update()` APIs, caller buffer safety for `startSwipePath()`, `cancel()` during holds/moves/double-tap gaps, mutual exclusion while `isBusy()`, disconnect/lifecycle aborts, overdue stall catch-up, and idle `update()` low-latency triggering.

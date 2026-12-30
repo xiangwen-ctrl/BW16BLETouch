@@ -30,7 +30,7 @@ void loop() {
 ```
 
 1. 在 Arduino IDE 安装 Realtek **AmebaD 3.1.7**（或 **3.2.0**）板卡包，并选择 **Ai-Thinker BW16 (RTL8720DN)**。首次配置可参考 [Realtek BW16 安装指南](https://ameba-doc-arduino-sdk.readthedocs-hosted.com/en/latest/ameba_d/bw16-typeb/Getting_Started/Getting%20Started%20with%20BW16.html)。
-2. 从 [v0.5.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.5.0) 下载 `BW16BLETouch-0.5.0.zip`，选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
+2. 从 [v0.6.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.6.0) 下载 `BW16BLETouch-0.6.0.zip`，选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
 3. 新建草图，粘贴以上代码，选择 BW16 的 USB 串口并上传。按 RST 后，在 Android 系统蓝牙设置中配对 **BW16 Touch**。
 4. 打开绘图或触点测试页面，将 Arduino 串口监视器设为 **115200**，发送字母 `t`。屏幕中心应收到一次点击。自己的按钮或定时器可以直接调用同一个 `touch.tap()`。
 
@@ -65,38 +65,61 @@ const BW16BLETouch::PathPoint route[] = {
 touch.swipePathPixel(route, sizeof(route) / sizeof(route[0]), 45);
 ```
 
-`longPressDrag()` 依次接受起终点坐标、`holdMs=800`、`durationMs=400`、`steps=20` 和可选的 `Units`。`longPressDragPixel()` 的坐标使用像素。初始停留可以为零。
+`longPressDrag()` 依次接受起终点坐标、`holdMs=800`、`durationMs=400`、`steps=20`、可选 `Units` 和可选 `Easing`（默认 `Linear`，可选 `EaseInOut`、`EaseIn`、`EaseOut`）。`longPressDragPixel()` 的坐标使用像素。初始停留可以为零。
 
-`swipePath(points, count, stepsPerSegment=20, units=Units::Hid)` 和 `swipePathPixel(points, count, stepsPerSegment=20)` 全程只保持一个触点。`PathPoint` 的 X/Y 为有符号 32 位整数，`travelMs` 和 `holdMs` 为无符号 16 位整数。第一个点的 travelMs 必须为零，后续各点的 travelMs 必须至少等于正数 stepsPerSegment。路径至少两个点，每个点的 holdMs 都可以为零，包括起点和终点。上例在起点长按，向下一点移动并停靠，再折返、到终点抬起。
+`swipePath(points, count, stepsPerSegment=20, units=Units::Hid, easing=Easing::Linear)` 和 `swipePathPixel(points, count, stepsPerSegment=20, easing=Easing::Linear)` 全程只保持一个触点。`PathPoint` 的 X/Y 为有符号 32 位整数，`travelMs` 和 `holdMs` 为无符号 16 位整数。第一个点的 travelMs 必须为零，后续各点的 travelMs 必须至少等于正数 stepsPerSegment。路径至少两个点，每个点的 holdMs 都可以为零，包括起点和终点。上例在起点长按，向下一点移动并停靠，再折返、到终点抬起。
 
-整条路径在按下前完成校验。调用返回前，数组需始终有效且保持原值。每段按相同的步数线性插值；调用会等待移动和停留完成。任何阶段断线都会终止后续路径，新连接需发起新手势。
+整条路径在按下前完成校验。阻塞调用 `swipePath()` 返回前，数组需始终有效且保持原值。每段按相同的步数和所选 `Easing` 曲线插值（默认线性）；任何阶段断线都会终止后续路径，新连接需发起新手势。
+
+### 非阻塞手势与缓动曲线
+
+当草图同时处理 Wi-Fi 套接字、串口指令，或需要在滑动中途取消手势时，可使用 `start*` 系列非阻塞接口，并在 `loop()` 中持续调用 `touch.update()` 推进：
+
+```cpp
+void loop() {
+    touch.update(); // 推进当前非阻塞手势并维护 BLE 链路状态
+    // ... 无阻塞处理 Wi-Fi、按键或串口指令 ...
+}
+
+// 发起 S 型缓动滑动，并在需要时中途立即取消：
+touch.startSwipePixel(180, 1600, 900, 1600, 600, 30, BW16BLETouch::Easing::EaseInOut);
+if (shouldStop && touch.isBusy()) {
+    touch.cancel(); // 立即在当前位置抬手并清理手势状态
+}
+```
+
+`startSwipePath()` 会将最多 `BW16BLETouch::maxAsyncPathPoints`（`16`）个映射后的路标点拷贝至静态内部缓冲区（零堆分配），调用返回后无需继续保持外部数组存活；阻塞版 `swipePath()` 仍保持无路标点数上限。
 
 ## API 参考
 
-库使用 AmebaD 的全局 BLE 外设和 HID 服务。所有实例共享一套状态，在同一个任务中顺序调用，勿与另一个直接管理 `BLE` 的外设库并用。手势会阻塞调用方直到提交抬起帧或检测到断连。
+库使用 AmebaD 的全局 BLE 外设和 HID 服务。所有实例共享一套状态，在同一个任务中顺序调用，勿与另一个直接管理 `BLE` 的外设库并用。阻塞式手势会等待直到提交抬起帧或检测到断连；非阻塞式 `start*` 手势共用同一状态机，由 `update()` 驱动。
 
 | 调用 | 参数与行为 |
 | --- | --- |
 | `begin(deviceName, manufacturer)` | 两项可省略，默认分别为 `BW16 Touch` 和 `BW16BLETouch`。名称限 1–18 个 UTF-8 字节以容纳广播，制造商限 1–20 字节。启动中重复调用或参数无效返回 false。 |
 | `isConnected()` | 返回外设连接槽 0 的 BLE 链路状态。首次配对需等待 Android 完成 HID 发现和通知订阅，或直接轮询 `isReady()`。 |
 | `isAuthenticated()` | 返回当前 BLE 链路是否已完成加密（`sec_level != GAP_SEC_LEVEL_NO`）。本库采用无 I/O 的 Just Works 配对，因此加密后的 Just Works / LE Secure Connections 链路即返回 true（不含 MITM 校验）。 |
-| `isReady()` | 返回链路是否已加密且主机已开启 HID 触控输入报告通知（实时 CCCD 订阅或已绑定主机的持久化 CCCD）。就绪满 600 ms 后若连接间隔仍高于 15 ms，会自动发起 7.5–15 ms 低延迟协商（最多重试 3 次、间隔 1 s；若用户显式调用过 `requestConnInterval()` 则不再自动覆盖）。 |
+| `isReady()` | 返回链路是否已加密且主机已开启 HID 触控输入报告通知（实时 CCCD 订阅或按连接 epoch 缓存的已绑定 CCCD）。就绪满 600 ms 后若连接间隔仍高于 15 ms，会自动发起 7.5–15 ms 低延迟协商（最多重试 3 次、间隔 1 s；若用户显式调用过 `requestConnInterval()` 则不再自动覆盖）。 |
 | `connIntervalMs()` | 返回当前 BLE 连接间隔（单位毫秒，1.25 ms 步进，如 `7.5`、`11.25`、`15.0`）；未连接时返回 `0.0`。 |
 | `requestConnInterval(minMs=7.5, maxMs=15.0, latency=0, timeoutMs=4000)` | 主动向主机发起连接参数更新请求（范围 `7.5`–`4000.0` ms、`latency` 0–499、`timeoutMs` 100–32000 且满足 `timeoutMs > (1 + latency) * maxMs * 2`）。最终参数由 Android 主机决定，可通过 `connIntervalMs()` 查询实际生效值。 |
 | `setBatteryLevel(level)` | 设置电量服务的百分比（`0`–`100`，`begin()` 默认初始化为 `100`）；可在 `begin()` 前后调用。 |
 | `bondCount()` | 返回 Flash 中当前已保存的 BLE 绑定设备数量（未启动或 `end()` 后返回 0）。 |
-| `clearBonds()` | 若存在活跃触点则先抬起，断开当前连接并清除全部 BLE 绑定密钥。需在 BLE 运行中调用。 |
-| `end()` | 尝试抬起有效触点、断开连接并关闭 BLE 外设。可再次 begin。当前运行期内保留尺寸和旋转设置。 |
-| `setScreenResolution(w, h)`、`setRotation(degrees)` | 配置坐标映射。角度仅接受 0、90、180、270；使用 uint16_t 容纳 270。按下期间拒绝改变映射。 |
-| `press(x, y, units)` | 开始一个触点。已有触点时返回 false。 |
-| `moveTo(x, y, units)` | 将当前按下的触点移动到绝对位置。 |
-| `release()` | 在最后报告的位置抬起。需要已有触点。 |
+| `clearBonds()` | 若存在活跃触点则先抬起，清理异步手势状态，断开当前连接并清除全部 BLE 绑定密钥。需在 BLE 运行中调用。 |
+| `end()` | 尝试抬起有效触点、清理异步手势状态、断开连接并关闭 BLE 外设。可再次 begin。当前运行期内保留尺寸和旋转设置。 |
+| `setScreenResolution(w, h)`、`setRotation(degrees)` | 配置坐标映射。角度仅接受 0、90、180、270；使用 uint16_t 容纳 270。按下期间或异步手势执行期间拒绝改变映射。 |
+| `press(x, y, units)` | 开始一个触点。已有触点或 `isBusy()` 为真时返回 false。 |
+| `moveTo(x, y, units)` | 将当前按下的触点移动到绝对位置。`isBusy()` 为真时返回 false。 |
+| `release()` | 在最后报告的位置抬起。需要已有触点且非异步手势状态。 |
 | `tap(x, y, holdMs, units)` | 按下后等待并抬起。holdMs 默认 60。 |
 | `doubleTap(x, y, intervalMs, units)` | 两次各按住 60 ms 的点击。intervalMs 从首次抬起算到第二次按下，默认 120。 |
 | `longPress(x, y, holdMs, units)` | 默认按住 800 ms。长按阈值由 Android 和应用决定。 |
-| `swipe(x1, y1, x2, y2, durationMs, steps, units)` | 按下、按时间线性插值移动到终点、抬起。默认 400 ms、20 步。两个端点均在按下前校验，要求 1 ≤ steps ≤ durationMs。 |
+| `swipe(x1, y1, x2, y2, durationMs, steps, units, easing)` | 按下、按所选 `Easing`（`Linear` / `EaseInOut` / `EaseIn` / `EaseOut`）插值移动到终点、抬起。默认 400 ms、20 步、线性。两个端点均在按下前校验，要求 1 ≤ steps ≤ durationMs。 |
+| `startTap`、`startDoubleTap`、`startLongPress`、`startSwipe`、`startLongPressDrag`、`startSwipePath` | 对应定时手势的非阻塞版本（均提供 `*Pixel` 简写）。完成校验并发送首帧按下后立即返回，由 `update()` 推进。 |
+| `update()` | 推进当前非阻塞手势并执行 BLE 链路维护。手势仍在进行时返回 `true`，空闲或完成后返回 `false`。 |
+| `cancel()` | 立即取消正在执行的非阻塞手势，若当前处于按下状态则在最后坐标发送抬手帧。确实取消了手势返回 `true`，空闲返回 `false`。 |
+| `isBusy()` | 当前活动 BLE 链路上是否有非阻塞手势正在执行。 |
 
-所有带 `units` 的方法默认使用 `Units::Hid`，显式传入 `Units::Pixels` 可使用像素坐标。另有 `pressPixel(x,y)`、`moveToPixel(x,y)`、`tapPixel(x,y,holdMs=60)`、`doubleTapPixel(x,y,intervalMs=120)`、`longPressPixel(x,y,holdMs=800)` 和 `swipePixel(x1,y1,x2,y2,durationMs=400,steps=20)` 简写。新增 `longPressDragPixel()` 和 `swipePathPixel()` 分别使用上述长按拖动和路径参数。
+所有带 `units` 的方法默认使用 `Units::Hid`，缓动曲线默认 `Easing::Linear`，显式传入 `Units::Pixels` 可使用像素坐标。另有 `pressPixel`、`moveToPixel`、`tapPixel`、`doubleTapPixel`、`longPressPixel`、`swipePixel`、`longPressDragPixel`、`swipePathPixel` 以及对应的 `startTapPixel`、`startDoubleTapPixel`、`startLongPressPixel`、`startSwipePixel`、`startLongPressDragPixel`、`startSwipePathPixel` 简写。
 
 
 手势的时长、间隔和步数参数为 uint16_t。建议先按每 15–30 ms 一步调试滑动。成功返回 true 表示调用已向本地 BLE 栈提交所需报告。AmebaBLE 的 `inputReport()` 返回 void，无法提供主机接收确认。断连、坐标越界、未配置像素尺寸或触点状态不匹配时返回 false。分步拖拽中若移动参数有误，仍可在最后有效位置调用 `release()`。库会根据蓝牙栈的断连通知让旧触点失效，即使草图在离线期间没有调用库。重连后请重新按下。
@@ -132,11 +155,12 @@ touch.swipePathPixel(route, sizeof(route) / sizeof(route[0]), 45);
 
 ### [SerialCommand](examples/SerialCommand/SerialCommand.ino)
 
-串口监视器设为 115200 波特率，行尾选择「换行」。每行一条命令，串口响应 `OK`、`ERR` 或连接状态。`pixel` 使用当前截图坐标，`tap`、`longpress`、`swipe` 使用 HID 逻辑坐标。以下各行可以单独发送。
+串口监视器设为 115200 波特率，行尾选择「换行」。每行一条命令，内部通过 `touch.update()` 非阻塞推进手势，支持中途发送 `cancel` 取消。`pixel` 使用当前截图坐标，`tap`、`longpress`、`swipe` 使用 HID 逻辑坐标。以下各行可以单独发送。
 
 ```text
 status
 info
+cancel
 interval 8 15
 clearbonds
 size 1080 2400
@@ -144,30 +168,36 @@ rotation 0
 pixel 540 1200
 tap 16384 16384
 longpress 8192 8192 800
-swipe 4096 24576 28672 24576 600 30
+swipe 4096 24576 28672 24576 600 30 easeinout
 ```
 
 ### [WiFiHttpControl](examples/WiFiHttpControl/WiFiHttpControl.ino)
 
-在草图顶部填写局域网 SSID 与密码，上传并将 Android 配对到 BW16。电脑浏览器打开串口打印的 IP。选择 Tap、Long press 或 Swipe；Coordinates 可选 HID 或 Screen pixels。像素模式填写当前方向的完整截图宽高。滑动还需填写终点、时长及步数。BW16 可以加入 2.4 GHz 或 5 GHz Wi-Fi，触控通过 BLE 发送。
+无需在源码中硬编码 Wi-Fi 密码：凭据通过 `FlashMemory` 持久化保存（同时兼容 AmebaD 3.1.7 与 3.2.0，且与 BLE FTL 绑定分区物理隔离）。首次上电（无配置）自动开启开放配网热点 `BW16-Touch-Setup`（访问 `http://192.168.1.1` 提交 SSID/密码），串口也随时支持 `wifi <ssid> [password]`、`wifi status`、`wifi clear`、`clearbonds`。进入 Station 模式后支持断网每 10 s 自动重连、mDNS 服务广播（主机名 `Ameba_XXXXXX.local`，服务实例 `bw16-touch-XXXX`，`_http._tcp` / `_bw16touch._tcp`）以及 UDP 4210 局域网发现（发送 `BW16TOUCH_DISCOVER` 即回复设备 IP 与状态）。
 
-`GET /` 返回控制页。以下接口均使用 `POST`，参数是十进制整数，无请求体。路径不加前缀时使用 HID 逻辑坐标（0..32767）。加上 `/px/W/H` 前缀后，以本次请求的屏幕宽高和像素坐标执行，左上角为原点。W、H 各为 1..32768，X < W，Y < H。每个像素请求自带宽高，客户端可独立使用。
+`GET /` 返回控制页（SoftAP 模式下返回配网页），`GET /status` 返回 BLE/Wi-Fi JSON 状态。以下接口均使用 `POST`，参数是十进制整数，无请求体。路径不加前缀时使用 HID 逻辑坐标（0..32767）；加上 `/px/W/H` 前缀后以像素坐标执行。
 
 | 操作 | HID 路径 | 像素路径 |
 |---|---|---|
 | 单击，按住 60 ms | `/tap/X/Y` | `/px/W/H/tap/X/Y` |
 | 长按 | `/longpress/X/Y/MS` | `/px/W/H/longpress/X/Y/MS` |
-| 滑动 | `/swipe/X1/Y1/X2/Y2/MS/STEPS` | `/px/W/H/swipe/X1/Y1/X2/Y2/MS/STEPS` |
+| 滑动（可选缓动） | `/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` | `/px/W/H/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` |
+| 取消当前手势 | `/cancel` | `/cancel` |
 
-MS 为 1..65535 毫秒，滑动要求 1 ≤ STEPS ≤ MS。手势完成提交后返回 HTTP 200；参数错误返回 400，未知路由返回 404，触控不可用返回 409。滑动与长按占用一次请求的执行时间，客户端超时应长于手势时长。此示例使用无需登录的明文 HTTP，适合受信任的局域网。
+MS 为 1..65535 毫秒，滑动要求 1 ≤ STEPS ≤ MS，可选 `{easing}` 支持 `linear`（默认）、`easeinout`、`easein`、`easeout`。默认采用非阻塞启动并立即返回 HTTP 200（便于中途调用 `POST /cancel` 且避免长手势 HTTP 超时）；如需等待手势完成后再返回可在路径末尾加 `?sync=1`。参数错误返回 400，未知路由返回 404，触控繁忙或未连接返回 409。此示例使用无需登录的明文 HTTP，适合受信任的局域网。
 
-将下面的 IP 换成串口显示的地址，示例使用 1080 × 2400 的完整截图。
+将下面的 IP 换成串口显示的地址（或 `Ameba_XXXXXX.local`），示例使用 1080 × 2400 的完整截图。
 
 ```sh
 curl -X POST http://192.168.1.50/px/1080/2400/tap/540/1200
 curl -X POST http://192.168.1.50/px/1080/2400/longpress/270/840/800
-curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30
+curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30/easeinout
+curl -X POST http://192.168.1.50/cancel
 ```
+
+### [WiFiTcpControl](examples/WiFiTcpControl/WiFiTcpControl.ino)
+
+面向脚本与高频控制的低延迟 TCP 长连接示例（端口 `4211`，开启 `TCP_NODELAY`），复用与 `WiFiHttpControl` 完全一致的 `FlashMemory` Wi-Fi 配置格式、断网自动重连、mDNS（`_bw16touch._tcp`）和 UDP 4210 局域网发现。支持 `ping`、`status`、`info`、`cancel`、`clearbonds`、`interval`、`size`、`rotation`、原始流式 `press`/`move`/`release` 以及带缓动曲线的非阻塞 `tap`/`pixel`/`doubletap`/`longpress`/`swipe`/`drag`。
 
 ## 手势验收页
 
@@ -185,7 +215,7 @@ curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30
 | 开发板与板卡包 | Android 主机 | 实测功能 |
 | --- | --- | --- |
 | Ai-Thinker BW16-Kit · AmebaD 3.1.7 | 小米 Pad 6 Pro，竖屏 1800 × 2880 | 串口像素单击、长按、滑动；5 GHz 局域网网页与独立 HTTP 接口各执行三种手势；`longPressDragPixel()` 与 `swipePathPixel()` 路径验收 |
-| Ai-Thinker BW16-Kit · AmebaD 3.2.0-build20260109 | 小米 Pad 6 Pro（Android 15），竖屏 1800 × 2880 | LE Secure Connections（`GAP_SEC_LEVEL_SC_UNAUTHEN`）、`isReady()` CCCD 检测、自动 15.00 ms / 手动 11.25 ms 连接间隔协商、`bondCount()` / `clearBonds()`、连续 10 轮 `end()` → `begin()` 生命周期，以及冷重启与软重启各 10/10 自动重连 |
+| Ai-Thinker BW16-Kit · AmebaD 3.2.0-build20260109 | 小米 Pad 6 Pro（Android 15），竖屏 1800 × 2880 | LE Secure Connections（`GAP_SEC_LEVEL_SC_UNAUTHEN`）、`isReady()` CCCD 检测、自动 15.00 ms / 手动 11.25 ms 连接间隔协商、`bondCount()` / `clearBonds()`、连续 10 轮 `end()` → `begin()` 生命周期、冷重启与软重启各 10/10 自动重连、4 种缓动曲线与中途 `cancel()` Android `getevent` 轨迹验收，以及 `FlashMemory` Wi-Fi 配网与 SoftAP/STA 重启和 BLE 绑定共存 |
 
 在这六次网络手势测试中，平板浏览器回传的起点和终点换算到屏幕像素后，单轴偏差最大为 0.5 像素。其他设备可按上方三点法校准。四个随库示例均已使用 BW16 板型编译。封装后的 longPressDragPixel()、swipePathPixel() 也已在同一设备上完成长按排序、四点折线和长按折返停靠验收。长按拖动配置起点停留 850 ms，首次移动实测约 903 ms；复合路径配置中途停留 600 ms，路标半径内停留实测约 686 ms（含半径内移动）。每项全程保持一个触点 ID，直至终点抬起。
 
@@ -202,6 +232,8 @@ curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30
 | 定向广播对照（`ADV_HDC_DIRECT_IND` 1.5 s 与 `ADV_LDC_DIRECT_IND` 5.0 s → 回退 `ADV_IND`，各 5 轮） | 定向阶段 **0 / 10**；回退无定向后 **10 / 10** | — | AmebaD 预编译栈关闭了 LL Privacy（`F_BT_LE_PRIVACY_SUPPORT=0`），Android 会轮换 RPA，导致发往已解析 Identity Address 的定向广播均被忽略，直到切回无定向 `ADV_IND` 才连上；因此库内保留快速无定向 `ADV_IND`。 |
 
 对比之下，v0.4.0（AmebaD 3.1.7、`GAP_ADTYPE_FLAGS_LIMITED`、200–300 ms 广播、未启用 LE SC 与 `RemoteWake`）在同一块开发板和同一台平板上 60 秒窗口内自动重连为 **0 / 10**。自动重连仍取决于具体 Android 厂商蓝牙栈策略；从 v0.4.0 升级后请先在 Android 取消旧配对再重新配对一次，使新的安全与 HID 标志生效。
+
+**非阻塞缓动、取消与局域网 HTTP/TCP 实测（v0.6.0）。** 在小米 Pad 6 Pro（Android 15）上运行 `SerialCommand`（`15.00 ms` 连接间隔、`1 ms` 周期调用 `touch.update()`），通过 Android `getevent` 实测 `4000 → 28000`（`600 ms`、30 步）滑动的 4 种曲线（`linear`、`easeinout`、`easein`、`easeout`）均严格单调、起止坐标精确（`4000` 至 `28000`），其中 `easeinout` 在 300 ms 中点精确落在 `16000`（按连接 epoch 缓存已绑定 CCCD 查询结果，消除了 1 kHz 轮询反复读取 FTL Flash 导致的 ~33% FreeRTOS SysTick 变慢问题）。在 `3000 ms` 慢速滑动中途发送 `cancel` 后，Android 立即在当前位置（`X = 9696`）收到 `BTN_TOUCH UP` 且 `isBusy()` 归零，后续 `tap` 正常送达。在 `WiFiHttpControl` 中，通过 `BW16-Touch-Setup`（`http://192.168.1.1`）SoftAP 网页配网写入 `FlashMemory` 并自动重启切入 Station 后，BLE 绑定完好（`bonds = 1`、`ble_ready = 1`、`15.00 ms`），UDP 4210 广播与 mDNS（`_bw16touch._tcp` 与 `Ameba_XXXXXX.local`）均正常发现，实测 `GET /status`（`29.3 ms`）、非阻塞 `POST /px/.../swipe/.../easeinout`（`41.4 ms`）、并发 `409 Touch busy`、中途 `POST /cancel`（`22.5 ms`、Android 立即抬手）及 `?sync=1`（`83.3 ms`）全部通过。烧录 `WiFiTcpControl` 后免重配直接复用 Flash 凭据，UDP/mDNS 正常广播 `proto=tcp`，50 次 TCP 长连接 `ping` RTT 实测 **最小 4.77 ms / 中位数 7.25 ms / P95 10.04 ms**，原生流式 `press`/`move`/`release` 轨迹完整，滑动中途 `info`/`ping`/`cancel` 响应 `8.6–10.9 ms` 且支持新客户端无缝接管。
 
 ## HID 报告
 

@@ -39,6 +39,42 @@ struct Point {
     uint16_t x, y;
 };
 
+struct MappedWaypoint {
+    uint16_t x;
+    uint16_t y;
+    uint16_t travelMs;
+    uint16_t holdMs;
+};
+
+enum class GesturePhase : uint8_t {
+    Idle,
+    Holding,
+    Moving,
+    DoubleTapHold1,
+    DoubleTapGap,
+    DoubleTapHold2
+};
+
+struct GestureState {
+    GesturePhase phase;
+    uint32_t epoch;
+    unsigned long stageStartMs;
+    MappedWaypoint waypoints[BW16BLETouch::maxAsyncPathPoints];
+    const BW16BLETouch::PathPoint* externalPoints;
+    BW16BLETouch::Units externalUnits;
+    size_t count;
+    size_t segIndex;
+    uint16_t stepsPerSegment;
+    uint16_t step;
+    uint16_t intervalMs;
+    BW16BLETouch::Easing easing;
+    Point segStart;
+    Point segEnd;
+    uint16_t segTravelMs;
+    uint16_t currentHoldMs;
+    bool completed;
+};
+
 const uint16_t hidMax = 32767;
 const float autoLowLatencyMaxMs = 15.0f;
 const unsigned long autoConnDelayMs = 600;
@@ -48,6 +84,7 @@ bool hidInitialized = false;
 bool running = false;
 bool touching = false;
 uint8_t batteryLevel = 100;
+GestureState gesture = {};
 // The stack reuses slot 0, including when the same bonded peer reconnects.
 // Callbacks run on the BLE task. Gesture and retry state belong to the sketch task.
 std::atomic<uint32_t> linkEpoch{1};
@@ -59,6 +96,8 @@ unsigned long readySeenMs = 0;
 uint8_t autoConnAttempts = 0;
 unsigned long lastAutoConnAttemptMs = 0;
 uint32_t userConnOverrideEpoch = 0;
+uint32_t bondedCccdEpoch = 0;
+bool bondedCccdFound = false;
 
 void onDisconnect(uint8_t connId) {
     if (connId == 0) {
@@ -112,24 +151,48 @@ bool isHidSubscribedRaw(uint32_t epoch) {
     if (cccdEpoch.load(std::memory_order_acquire) == epoch) {
         return cccdSubscribed.load(std::memory_order_relaxed);
     }
+    if (bondedCccdEpoch == epoch) {
+        return bondedCccdFound;
+    }
     uint8_t addr[GAP_BD_ADDR_LEN] = {};
     uint8_t addrType = 0;
     if (le_get_conn_addr(0, addr, &addrType)) {
         T_LE_KEY_ENTRY* entry =
             le_find_key_entry(addr, static_cast<T_GAP_REMOTE_ADDR_TYPE>(addrType));
-        if (entry && (entry->flags & LE_KEY_STORE_CCCD_DATA_BIT)) {
-            return true;
-        }
+        bondedCccdFound = entry && ((entry->flags & LE_KEY_STORE_CCCD_DATA_BIT) != 0);
+        bondedCccdEpoch = epoch;
+        return bondedCccdFound;
     }
     return false;
 }
 
+void clearGestureState(bool completed) {
+    gesture.phase = GesturePhase::Idle;
+    gesture.externalPoints = nullptr;
+    gesture.count = 0;
+    gesture.segIndex = 0;
+    gesture.step = 0;
+    gesture.completed = completed;
+}
+
+bool isGestureActiveRaw() {
+    if (gesture.phase == GesturePhase::Idle) return false;
+    if (!isLinkConnectedRaw() || gesture.epoch != linkEpoch.load(std::memory_order_acquire)) {
+        clearGestureState(false);
+        return false;
+    }
+    return true;
+}
+
 void resetLinkTracking() {
+    clearGestureState(false);
     cccdSubscribed.store(false, std::memory_order_relaxed);
     cccdEpoch.store(0, std::memory_order_relaxed);
     readySeenEpoch = 0;
     autoConnAttempts = 0;
     userConnOverrideEpoch = 0;
+    bondedCccdEpoch = 0;
+    bondedCccdFound = false;
     linkEpoch.fetch_add(1, std::memory_order_release);
 }
 
@@ -206,6 +269,37 @@ bool mapPoint(int32_t x, int32_t y, BW16BLETouch::Units units, Point& out) {
     return true;
 }
 
+bool isValidEasing(BW16BLETouch::Easing easing) {
+    return easing == BW16BLETouch::Easing::Linear ||
+           easing == BW16BLETouch::Easing::EaseInOut ||
+           easing == BW16BLETouch::Easing::EaseIn ||
+           easing == BW16BLETouch::Easing::EaseOut;
+}
+
+uint16_t interpolateAxis(uint16_t start, uint16_t finish, uint16_t step,
+                         uint16_t steps, BW16BLETouch::Easing easing) {
+    if (step == 0) return start;
+    if (step >= steps) return finish;
+    const int32_t delta = int32_t(finish) - int32_t(start);
+    if (easing == BW16BLETouch::Easing::Linear) {
+        return uint16_t(int32_t(start) + (delta * int32_t(step)) / int32_t(steps));
+    }
+    const float t = float(step) / float(steps);
+    float u = t;
+    if (easing == BW16BLETouch::Easing::EaseIn) {
+        u = t * t;
+    } else if (easing == BW16BLETouch::Easing::EaseOut) {
+        u = t * (2.0f - t);
+    } else {
+        u = t * t * (3.0f - 2.0f * t);
+    }
+    const float offset = float(delta) * u;
+    int32_t value = int32_t(start) + int32_t(offset >= 0.0f ? offset + 0.5f : offset - 0.5f);
+    if (value < 0) value = 0;
+    else if (value > int32_t(hidMax)) value = int32_t(hidMax);
+    return uint16_t(value);
+}
+
 bool sendPoint(Point point, bool down, uint32_t epoch) {
     if (!BW16BLETouch::isConnected() || linkEpoch.load() != epoch) return false;
     uint8_t report[] = {uint8_t(down), 0, uint8_t(point.x), uint8_t(point.x >> 8),
@@ -217,35 +311,224 @@ bool sendPoint(Point point, bool down, uint32_t epoch) {
     return linkEpoch.load() == epoch;
 }
 
-bool waitConnected(unsigned long start, uint16_t dueMs, uint32_t epoch) {
-    while (millis() - start < dueMs) {
-        if (!BW16BLETouch::isConnected() || linkEpoch.load() != epoch) return false;
-        unsigned long elapsed = millis() - start;
-        if (elapsed >= dueMs) break;
-        unsigned long remaining = dueMs - elapsed;
-        delay(remaining < 10 ? remaining : 10);
+bool fetchWaypoint(size_t index, MappedWaypoint& out) {
+    if (index >= gesture.count) return false;
+    if (gesture.externalPoints) {
+        Point p;
+        const BW16BLETouch::PathPoint& raw = gesture.externalPoints[index];
+        if (!mapPoint(raw.x, raw.y, gesture.externalUnits, p)) return false;
+        out = {p.x, p.y, raw.travelMs, raw.holdMs};
+        return true;
     }
-    return BW16BLETouch::isConnected() && linkEpoch.load() == epoch;
+    out = gesture.waypoints[index];
+    return true;
 }
 
-bool tapPoint(Point point, uint16_t holdMs, uint32_t epoch) {
-    return !touching && sendPoint(point, true, epoch) &&
-           waitConnected(millis(), holdMs, epoch) && sendPoint(point, false, epoch);
+bool beginNextSegmentOrRelease(unsigned long now) {
+    if (gesture.segIndex + 1 < gesture.count) {
+        MappedWaypoint nextWp;
+        if (!fetchWaypoint(gesture.segIndex + 1, nextWp)) {
+            clearGestureState(false);
+            return false;
+        }
+        gesture.segStart = gesture.segEnd;
+        gesture.segEnd = {nextWp.x, nextWp.y};
+        gesture.segTravelMs = nextWp.travelMs;
+        gesture.currentHoldMs = nextWp.holdMs;
+        gesture.segIndex += 1;
+        gesture.step = 1;
+        gesture.stageStartMs = now;
+        gesture.phase = GesturePhase::Moving;
+        return true;
+    }
+    const bool ok = sendPoint(gesture.segEnd, false, gesture.epoch);
+    clearGestureState(ok);
+    return false;
 }
 
-bool moveLine(Point start, Point finish, uint16_t durationMs, uint16_t steps, uint32_t epoch) {
-    const unsigned long started = millis();
-    const int32_t dx = int32_t(finish.x) - start.x;
-    const int32_t dy = int32_t(finish.y) - start.y;
-    for (int32_t i = 1; i <= steps; ++i) {
-        const uint16_t due = uint16_t((uint32_t(durationMs) * i) / steps);
-        if (!waitConnected(started, due, epoch)) return false;
-        Point next = {uint16_t(start.x + dx * i / steps), uint16_t(start.y + dy * i / steps)};
-        if (!sendPoint(next, true, epoch)) return false;
+bool startSingleHoldInternal(Point point, uint16_t holdMs, uint32_t epoch) {
+    if (!sendPoint(point, true, epoch)) return false;
+    clearGestureState(false);
+    gesture.phase = GesturePhase::Holding;
+    gesture.epoch = epoch;
+    gesture.stageStartMs = millis();
+    gesture.waypoints[0] = {point.x, point.y, 0, holdMs};
+    gesture.count = 1;
+    gesture.segIndex = 0;
+    gesture.segStart = point;
+    gesture.segEnd = point;
+    gesture.currentHoldMs = holdMs;
+    return true;
+}
+
+bool startDoubleTapInternal(Point point, uint16_t intervalMs, uint32_t epoch) {
+    if (!sendPoint(point, true, epoch)) return false;
+    clearGestureState(false);
+    gesture.phase = GesturePhase::DoubleTapHold1;
+    gesture.epoch = epoch;
+    gesture.stageStartMs = millis();
+    gesture.segStart = point;
+    gesture.segEnd = point;
+    gesture.intervalMs = intervalMs;
+    return true;
+}
+
+bool startPathInternal(const BW16BLETouch::PathPoint* points, size_t count,
+                       uint16_t stepsPerSegment, BW16BLETouch::Units units,
+                       BW16BLETouch::Easing easing, bool allowExternal) {
+    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
+    if (!points || count < 2 || !stepsPerSegment || !isValidEasing(easing) ||
+        !BW16BLETouch::isConnected() || touching || isGestureActiveRaw() ||
+        points[0].travelMs != 0) return false;
+    if (!allowExternal && count > BW16BLETouch::maxAsyncPathPoints) return false;
+
+    const bool useExternal = count > BW16BLETouch::maxAsyncPathPoints;
+    Point first = {0, 0};
+    for (size_t i = 0; i < count; ++i) {
+        Point mapped;
+        if (!mapPoint(points[i].x, points[i].y, units, mapped) ||
+            (i > 0 && points[i].travelMs < stepsPerSegment)) return false;
+        if (i == 0) first = mapped;
+        if (!useExternal) {
+            gesture.waypoints[i] = {mapped.x, mapped.y, points[i].travelMs, points[i].holdMs};
+        }
+    }
+
+    if (!sendPoint(first, true, epoch)) return false;
+    const unsigned long now = millis();
+    gesture.phase = GesturePhase::Holding;
+    gesture.epoch = epoch;
+    gesture.stageStartMs = now;
+    gesture.externalPoints = useExternal ? points : nullptr;
+    gesture.externalUnits = units;
+    gesture.count = count;
+    gesture.segIndex = 0;
+    gesture.stepsPerSegment = stepsPerSegment;
+    gesture.step = 0;
+    gesture.easing = easing;
+    gesture.segStart = first;
+    gesture.segEnd = first;
+    gesture.segTravelMs = 0;
+    gesture.currentHoldMs = points[0].holdMs;
+    gesture.completed = false;
+
+    if (gesture.currentHoldMs == 0) {
+        beginNextSegmentOrRelease(now);
     }
     return true;
 }
+
+bool stepGesture(unsigned long now) {
+    while (isGestureActiveRaw()) {
+        const unsigned long elapsed = now - gesture.stageStartMs;
+        switch (gesture.phase) {
+            case GesturePhase::Holding:
+                if (elapsed < gesture.currentHoldMs) return true;
+                if (!beginNextSegmentOrRelease(now)) return false;
+                break;
+
+            case GesturePhase::Moving: {
+                const uint32_t firstDue =
+                    (uint32_t(gesture.segTravelMs) * gesture.step) / gesture.stepsPerSegment;
+                if (elapsed < firstDue) return true;
+                uint16_t targetStep = gesture.step;
+                while (targetStep < gesture.stepsPerSegment) {
+                    const uint32_t nextDue =
+                        (uint32_t(gesture.segTravelMs) * (targetStep + 1)) /
+                        gesture.stepsPerSegment;
+                    if (elapsed >= nextDue) ++targetStep;
+                    else break;
+                }
+                const Point next = {
+                    interpolateAxis(gesture.segStart.x, gesture.segEnd.x, targetStep,
+                                    gesture.stepsPerSegment, gesture.easing),
+                    interpolateAxis(gesture.segStart.y, gesture.segEnd.y, targetStep,
+                                    gesture.stepsPerSegment, gesture.easing)
+                };
+                if (!sendPoint(next, true, gesture.epoch)) {
+                    clearGestureState(false);
+                    return false;
+                }
+                if (targetStep < gesture.stepsPerSegment) {
+                    gesture.step = uint16_t(targetStep + 1);
+                    return true;
+                }
+                gesture.stageStartMs = now;
+                gesture.phase = GesturePhase::Holding;
+                break;
+            }
+
+            case GesturePhase::DoubleTapHold1:
+                if (elapsed < 60) return true;
+                if (!sendPoint(gesture.segStart, false, gesture.epoch)) {
+                    clearGestureState(false);
+                    return false;
+                }
+                gesture.stageStartMs = now;
+                gesture.phase = GesturePhase::DoubleTapGap;
+                break;
+
+            case GesturePhase::DoubleTapGap:
+                if (elapsed < gesture.intervalMs) return true;
+                if (!sendPoint(gesture.segStart, true, gesture.epoch)) {
+                    clearGestureState(false);
+                    return false;
+                }
+                gesture.stageStartMs = now;
+                gesture.phase = GesturePhase::DoubleTapHold2;
+                break;
+
+            case GesturePhase::DoubleTapHold2: {
+                if (elapsed < 60) return true;
+                const bool ok = sendPoint(gesture.segStart, false, gesture.epoch);
+                clearGestureState(ok);
+                return false;
+            }
+
+            default:
+                clearGestureState(false);
+                return false;
+        }
+    }
+    return false;
+}
+
+uint32_t nextDueDelayMs(unsigned long now) {
+    uint32_t due = 0;
+    switch (gesture.phase) {
+        case GesturePhase::Holding:
+            due = gesture.currentHoldMs;
+            break;
+        case GesturePhase::Moving:
+            due = (uint32_t(gesture.segTravelMs) * gesture.step) / gesture.stepsPerSegment;
+            break;
+        case GesturePhase::DoubleTapHold1:
+        case GesturePhase::DoubleTapHold2:
+            due = 60;
+            break;
+        case GesturePhase::DoubleTapGap:
+            due = gesture.intervalMs;
+            break;
+        default:
+            return 0;
+    }
+    const unsigned long elapsed = now - gesture.stageStartMs;
+    return elapsed >= due ? 0 : uint32_t(due - elapsed);
+}
+
+bool runBlockingGesture() {
+    while (isGestureActiveRaw()) {
+        const uint32_t remaining = nextDueDelayMs(millis());
+        if (remaining > 0) {
+            delay(remaining < 10 ? remaining : 10);
+        }
+        BW16BLETouch::update();
+    }
+    return gesture.completed;
+}
 } // namespace
+
+constexpr size_t BW16BLETouch::maxAsyncPathPoints;
 
 bool BW16BLETouch::begin(const char* name, const char* manufacturer) {
     // 31-byte advertisement minus flags, appearance, HID UUID, and name header.
@@ -303,7 +586,10 @@ bool BW16BLETouch::begin(const char* name, const char* manufacturer) {
 bool BW16BLETouch::isConnected() {
     if (!isLinkConnectedRaw()) return false;
     const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
-    if (isLinkAuthenticatedRaw() && isHidSubscribedRaw(epoch)) {
+    const bool needAutoConn =
+        userConnOverrideEpoch != epoch &&
+        !(readySeenEpoch == epoch && autoConnAttempts >= autoConnMaxAttempts);
+    if (needAutoConn && isLinkAuthenticatedRaw() && isHidSubscribedRaw(epoch)) {
         maybeRequestLowLatency(epoch);
     }
     return true;
@@ -354,6 +640,7 @@ uint8_t BW16BLETouch::bondCount() {
 
 bool BW16BLETouch::clearBonds() {
     if (!running) return false;
+    clearGestureState(false);
     if (isLinkConnectedRaw()) {
         if (touching) {
             release();
@@ -372,6 +659,7 @@ bool BW16BLETouch::clearBonds() {
 
 void BW16BLETouch::end() {
     if (!running) return;
+    clearGestureState(false);
     if (isLinkConnectedRaw()) {
         if (touching) {
             release();
@@ -388,7 +676,9 @@ void BW16BLETouch::end() {
 }
 
 bool BW16BLETouch::setScreenResolution(uint16_t w, uint16_t h) {
-    if (!w || !h || w > 32768 || h > 32768 || (isConnected() && touching)) return false;
+    if (!w || !h || w > 32768 || h > 32768 || (isConnected() && touching) || isGestureActiveRaw()) {
+        return false;
+    }
     width = w;
     height = h;
     return true;
@@ -396,37 +686,91 @@ bool BW16BLETouch::setScreenResolution(uint16_t w, uint16_t h) {
 
 bool BW16BLETouch::setRotation(uint16_t degrees) {
     if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return false;
-    if (isConnected() && touching) return false;
+    if ((isConnected() && touching) || isGestureActiveRaw()) return false;
     rotation = degrees;
     return true;
 }
 
 bool BW16BLETouch::press(int32_t x, int32_t y, Units units) {
-    const uint32_t epoch = linkEpoch.load();
+    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
     Point p;
-    return isConnected() && !touching && mapPoint(x, y, units, p) && sendPoint(p, true, epoch);
+    return isConnected() && !touching && !isGestureActiveRaw() &&
+           mapPoint(x, y, units, p) && sendPoint(p, true, epoch);
 }
 
 bool BW16BLETouch::moveTo(int32_t x, int32_t y, Units units) {
     Point p;
-    return isConnected() && touching && mapPoint(x, y, units, p) && sendPoint(p, true, contactEpoch);
+    return isConnected() && touching && !isGestureActiveRaw() &&
+           mapPoint(x, y, units, p) && sendPoint(p, true, contactEpoch);
 }
 
 bool BW16BLETouch::release() {
-    return isConnected() && touching && sendPoint(last, false, contactEpoch);
+    return isConnected() && touching && !isGestureActiveRaw() &&
+           sendPoint(last, false, contactEpoch);
+}
+
+bool BW16BLETouch::startTap(int32_t x, int32_t y, uint16_t holdMs, Units units) {
+    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
+    Point p;
+    return isConnected() && !touching && !isGestureActiveRaw() &&
+           mapPoint(x, y, units, p) && startSingleHoldInternal(p, holdMs, epoch);
+}
+
+bool BW16BLETouch::startDoubleTap(int32_t x, int32_t y, uint16_t intervalMs, Units units) {
+    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
+    Point p;
+    return isConnected() && !touching && !isGestureActiveRaw() &&
+           mapPoint(x, y, units, p) && startDoubleTapInternal(p, intervalMs, epoch);
+}
+
+bool BW16BLETouch::startLongPress(int32_t x, int32_t y, uint16_t holdMs, Units units) {
+    return startTap(x, y, holdMs, units);
+}
+
+bool BW16BLETouch::startSwipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                              uint16_t durationMs, uint16_t steps, Units units, Easing easing) {
+    return startLongPressDrag(x1, y1, x2, y2, 0, durationMs, steps, units, easing);
+}
+
+bool BW16BLETouch::startLongPressDrag(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                      uint16_t holdMs, uint16_t durationMs, uint16_t steps,
+                                      Units units, Easing easing) {
+    const PathPoint points[2] = {
+        {x1, y1, 0, holdMs},
+        {x2, y2, durationMs, 0}
+    };
+    return startPathInternal(points, 2, steps, units, easing, false);
+}
+
+bool BW16BLETouch::startSwipePath(const PathPoint* points, size_t count,
+                                  uint16_t stepsPerSegment, Units units, Easing easing) {
+    return startPathInternal(points, count, stepsPerSegment, units, easing, false);
+}
+
+bool BW16BLETouch::update() {
+    isConnected();
+    return stepGesture(millis());
+}
+
+bool BW16BLETouch::cancel() {
+    if (!isGestureActiveRaw()) return false;
+    if (touching) {
+        sendPoint(last, false, contactEpoch);
+    }
+    clearGestureState(false);
+    return true;
+}
+
+bool BW16BLETouch::isBusy() {
+    return isGestureActiveRaw();
 }
 
 bool BW16BLETouch::tap(int32_t x, int32_t y, uint16_t holdMs, Units units) {
-    const uint32_t epoch = linkEpoch.load();
-    Point p;
-    return isConnected() && mapPoint(x, y, units, p) && tapPoint(p, holdMs, epoch);
+    return startTap(x, y, holdMs, units) && runBlockingGesture();
 }
 
 bool BW16BLETouch::doubleTap(int32_t x, int32_t y, uint16_t intervalMs, Units units) {
-    const uint32_t epoch = linkEpoch.load();
-    Point p;
-    return isConnected() && mapPoint(x, y, units, p) && tapPoint(p, 60, epoch) &&
-           waitConnected(millis(), intervalMs, epoch) && tapPoint(p, 60, epoch);
+    return startDoubleTap(x, y, intervalMs, units) && runBlockingGesture();
 }
 
 bool BW16BLETouch::longPress(int32_t x, int32_t y, uint16_t holdMs, Units units) {
@@ -434,42 +778,19 @@ bool BW16BLETouch::longPress(int32_t x, int32_t y, uint16_t holdMs, Units units)
 }
 
 bool BW16BLETouch::swipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                         uint16_t durationMs, uint16_t steps, Units units) {
-    return longPressDrag(x1, y1, x2, y2, 0, durationMs, steps, units);
+                         uint16_t durationMs, uint16_t steps, Units units, Easing easing) {
+    return longPressDrag(x1, y1, x2, y2, 0, durationMs, steps, units, easing);
 }
 
 bool BW16BLETouch::longPressDrag(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                                 uint16_t holdMs, uint16_t durationMs, uint16_t steps, Units units) {
-    Point start, finish;
-    const uint32_t epoch = linkEpoch.load();
-    if (!steps || steps > durationMs || !isConnected() || touching ||
-        !mapPoint(x1, y1, units, start) || !mapPoint(x2, y2, units, finish)) return false;
-    if (!sendPoint(start, true, epoch)) return false;
-    return waitConnected(millis(), holdMs, epoch) &&
-           moveLine(start, finish, durationMs, steps, epoch) &&
-           sendPoint(finish, false, epoch);
+                                 uint16_t holdMs, uint16_t durationMs, uint16_t steps,
+                                 Units units, Easing easing) {
+    return startLongPressDrag(x1, y1, x2, y2, holdMs, durationMs, steps, units, easing) &&
+           runBlockingGesture();
 }
 
 bool BW16BLETouch::swipePath(const PathPoint* points, size_t count,
-                             uint16_t stepsPerSegment, Units units) {
-    const uint32_t epoch = linkEpoch.load();
-    if (!points || count < 2 || !stepsPerSegment ||
-        !isConnected() || touching || points[0].travelMs != 0) return false;
-    Point mapped;
-    for (size_t i = 0; i < count; ++i) {
-        if (!mapPoint(points[i].x, points[i].y, units, mapped) ||
-            (i > 0 && points[i].travelMs < stepsPerSegment)) return false;
-    }
-    Point previous;
-    if (!mapPoint(points[0].x, points[0].y, units, previous) ||
-        !sendPoint(previous, true, epoch) ||
-        !waitConnected(millis(), points[0].holdMs, epoch)) return false;
-    for (size_t i = 1; i < count; ++i) {
-        Point next;
-        if (!mapPoint(points[i].x, points[i].y, units, next) ||
-            !moveLine(previous, next, points[i].travelMs, stepsPerSegment, epoch) ||
-            !waitConnected(millis(), points[i].holdMs, epoch)) return false;
-        previous = next;
-    }
-    return sendPoint(previous, false, epoch);
+                             uint16_t stepsPerSegment, Units units, Easing easing) {
+    return startPathInternal(points, count, stepsPerSegment, units, easing, true) &&
+           runBlockingGesture();
 }
