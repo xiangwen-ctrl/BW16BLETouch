@@ -29,8 +29,8 @@ void loop() {
 }
 ```
 
-1. 在 Arduino IDE 安装 Realtek **AmebaD 3.1.7** 板卡包，并选择 **Ai-Thinker BW16 (RTL8720DN)**。首次配置可参考 [Realtek BW16 安装指南](https://ameba-doc-arduino-sdk.readthedocs-hosted.com/en/latest/ameba_d/bw16-typeb/Getting_Started/Getting%20Started%20with%20BW16.html)。
-2. 从 [v0.4.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.4.0) 下载 `BW16BLETouch-0.4.0.zip`，选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
+1. 在 Arduino IDE 安装 Realtek **AmebaD 3.1.7**（或 **3.2.0**）板卡包，并选择 **Ai-Thinker BW16 (RTL8720DN)**。首次配置可参考 [Realtek BW16 安装指南](https://ameba-doc-arduino-sdk.readthedocs-hosted.com/en/latest/ameba_d/bw16-typeb/Getting_Started/Getting%20Started%20with%20BW16.html)。
+2. 从 [v0.5.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.5.0) 下载 `BW16BLETouch-0.5.0.zip`，选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
 3. 新建草图，粘贴以上代码，选择 BW16 的 USB 串口并上传。按 RST 后，在 Android 系统蓝牙设置中配对 **BW16 Touch**。
 4. 打开绘图或触点测试页面，将 Arduino 串口监视器设为 **115200**，发送字母 `t`。屏幕中心应收到一次点击。自己的按钮或定时器可以直接调用同一个 `touch.tap()`。
 
@@ -78,7 +78,14 @@ touch.swipePathPixel(route, sizeof(route) / sizeof(route[0]), 45);
 | 调用 | 参数与行为 |
 | --- | --- |
 | `begin(deviceName, manufacturer)` | 两项可省略，默认分别为 `BW16 Touch` 和 `BW16BLETouch`。名称限 1–18 个 UTF-8 字节以容纳广播，制造商限 1–20 字节。启动中重复调用或参数无效返回 false。 |
-| `isConnected()` | 返回 BLE 链路状态。首次配对还需等待 Android 完成 HID 发现和通知订阅。 |
+| `isConnected()` | 返回外设连接槽 0 的 BLE 链路状态。首次配对需等待 Android 完成 HID 发现和通知订阅，或直接轮询 `isReady()`。 |
+| `isAuthenticated()` | 返回当前 BLE 链路是否已完成加密（`sec_level != GAP_SEC_LEVEL_NO`）。本库采用无 I/O 的 Just Works 配对，因此加密后的 Just Works / LE Secure Connections 链路即返回 true（不含 MITM 校验）。 |
+| `isReady()` | 返回链路是否已加密且主机已开启 HID 触控输入报告通知（实时 CCCD 订阅或已绑定主机的持久化 CCCD）。就绪满 600 ms 后若连接间隔仍高于 15 ms，会自动发起 7.5–15 ms 低延迟协商（最多重试 3 次、间隔 1 s；若用户显式调用过 `requestConnInterval()` 则不再自动覆盖）。 |
+| `connIntervalMs()` | 返回当前 BLE 连接间隔（单位毫秒，1.25 ms 步进，如 `7.5`、`11.25`、`15.0`）；未连接时返回 `0.0`。 |
+| `requestConnInterval(minMs=7.5, maxMs=15.0, latency=0, timeoutMs=4000)` | 主动向主机发起连接参数更新请求（范围 `7.5`–`4000.0` ms、`latency` 0–499、`timeoutMs` 100–32000 且满足 `timeoutMs > (1 + latency) * maxMs * 2`）。最终参数由 Android 主机决定，可通过 `connIntervalMs()` 查询实际生效值。 |
+| `setBatteryLevel(level)` | 设置电量服务的百分比（`0`–`100`，`begin()` 默认初始化为 `100`）；可在 `begin()` 前后调用。 |
+| `bondCount()` | 返回 Flash 中当前已保存的 BLE 绑定设备数量（未启动或 `end()` 后返回 0）。 |
+| `clearBonds()` | 若存在活跃触点则先抬起，断开当前连接并清除全部 BLE 绑定密钥。需在 BLE 运行中调用。 |
 | `end()` | 尝试抬起有效触点、断开连接并关闭 BLE 外设。可再次 begin。当前运行期内保留尺寸和旋转设置。 |
 | `setScreenResolution(w, h)`、`setRotation(degrees)` | 配置坐标映射。角度仅接受 0、90、180、270；使用 uint16_t 容纳 270。按下期间拒绝改变映射。 |
 | `press(x, y, units)` | 开始一个触点。已有触点时返回 false。 |
@@ -129,6 +136,9 @@ touch.swipePathPixel(route, sizeof(route) / sizeof(route[0]), 45);
 
 ```text
 status
+info
+interval 8 15
+clearbonds
 size 1080 2400
 rotation 0
 pixel 540 1200
@@ -174,13 +184,24 @@ curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30
 
 | 开发板与板卡包 | Android 主机 | 实测功能 |
 | --- | --- | --- |
-| Ai-Thinker BW16-Kit · AmebaD 3.1.7 | 小米 Pad 6 Pro，竖屏 1800 × 2880 | 串口像素单击、长按、滑动；5 GHz 局域网网页与独立 HTTP 接口各执行三种手势 |
+| Ai-Thinker BW16-Kit · AmebaD 3.1.7 | 小米 Pad 6 Pro，竖屏 1800 × 2880 | 串口像素单击、长按、滑动；5 GHz 局域网网页与独立 HTTP 接口各执行三种手势；`longPressDragPixel()` 与 `swipePathPixel()` 路径验收 |
+| Ai-Thinker BW16-Kit · AmebaD 3.2.0-build20260109 | 小米 Pad 6 Pro（Android 15），竖屏 1800 × 2880 | LE Secure Connections（`GAP_SEC_LEVEL_SC_UNAUTHEN`）、`isReady()` CCCD 检测、自动 15.00 ms / 手动 11.25 ms 连接间隔协商、`bondCount()` / `clearBonds()`、连续 10 轮 `end()` → `begin()` 生命周期，以及冷重启与软重启各 10/10 自动重连 |
 
 在这六次网络手势测试中，平板浏览器回传的起点和终点换算到屏幕像素后，单轴偏差最大为 0.5 像素。其他设备可按上方三点法校准。四个随库示例均已使用 BW16 板型编译。封装后的 longPressDragPixel()、swipePathPixel() 也已在同一设备上完成长按排序、四点折线和长按折返停靠验收。长按拖动配置起点停留 850 ms，首次移动实测约 903 ms；复合路径配置中途停留 600 ms，路标半径内停留实测约 686 ms（含半径内移动）。每项全程保持一个触点 ID，直至终点抬起。
 
-**手动重连。** 平板先记录到点击 (450.49, 1400.45)。在同一次上电中，草图执行 `end()`，确认连接已断开，再执行 `begin()`。在平板上手动连接原配对后，沿用原像素尺寸的第二次点击落在 (900.49, 1400.45)。
+**连接间隔与安全等级。** 在小米 Pad 6 Pro（Android 15）+ AmebaD `3.2.0-build20260109` 上，首次配对协商为 LE Secure Connections Just Works（`GAP_SEC_LEVEL_SC_UNAUTHEN`，`0x07`），初始连接间隔 30.00 ms。轮询 `isReady()` 后 10/10 轮自动协商至 **15.00 ms**；手动调用 `requestConnInterval(7.5f, 7.5f)` 可进一步降至 **11.25 ms**（该主机可接受的最低间隔）。
 
-**自动重连。** 在同一块开发板和同一台平板上另做了一次测试：连续执行 10 轮 `end()` → `begin()`，期间未复位开发板，也未手动操作蓝牙。每轮 `begin()` 均成功返回，板端均报告已开始广播。从每次 `begin()` 返回起观察 60 秒，平板自动重连 **0/10**，因此这 10 轮均未发送测试点击。只有首轮从已连接状态开始，后九轮开始时连接已经断开。
+**手动重连（v0.4.0 / AmebaD 3.1.7）。** 平板先记录到点击 (450.49, 1400.45)。在同一次上电中，草图执行 `end()`，确认连接已断开，再执行 `begin()`。在平板上手动连接原配对后，沿用原像素尺寸的第二次点击落在 (900.49, 1400.45)。
+
+**自动重连。** 改为 `GAP_ADTYPE_FLAGS_GENERAL | BREDR_NOT_SUPPORTED`、20–40 ms 快速无定向广播（`ADV_IND`）、LE Secure Connections（`GAP_AUTHEN_BIT_SC_FLAG`）、外设主动安全请求及 HID Info `0x03`（`RemoteWake | NormallyConnectable`）后，在 AmebaD `3.2.0-build20260109` + 小米 Pad 6 Pro（Android 15）上全程无手动蓝牙操作测得：
+
+| 重连实验场景 | 自动重连并就绪 | 稳定连接间隔 | 实测备注 |
+| --- | --- | --- | --- |
+| MCU 冷重启（`sys_reset()`，10 轮） | **10 / 10**（上电起 3.74–4.72 s） | 600 ms 延迟优化前测得 30.00 ms；优化后上电实测 **15.00 ms** | 10 / 10 轮就绪后立即发送 `tap` 均成功。 |
+| 软重启 `end()` → `begin()`（10 轮，快速 `ADV_IND`） | **10 / 10**（`begin()` 后 0.30–4.28 s） | **15.00 ms**（10 / 10） | 10 / 10 轮 `tap` 成功，Android Input 实测收到 `DOWN`/`UP` 事件。 |
+| 定向广播对照（`ADV_HDC_DIRECT_IND` 1.5 s 与 `ADV_LDC_DIRECT_IND` 5.0 s → 回退 `ADV_IND`，各 5 轮） | 定向阶段 **0 / 10**；回退无定向后 **10 / 10** | — | AmebaD 预编译栈关闭了 LL Privacy（`F_BT_LE_PRIVACY_SUPPORT=0`），Android 会轮换 RPA，导致发往已解析 Identity Address 的定向广播均被忽略，直到切回无定向 `ADV_IND` 才连上；因此库内保留快速无定向 `ADV_IND`。 |
+
+对比之下，v0.4.0（AmebaD 3.1.7、`GAP_ADTYPE_FLAGS_LIMITED`、200–300 ms 广播、未启用 LE SC 与 `RemoteWake`）在同一块开发板和同一台平板上 60 秒窗口内自动重连为 **0 / 10**。自动重连仍取决于具体 Android 厂商蓝牙栈策略；从 v0.4.0 升级后请先在 Android 取消旧配对再重新配对一次，使新的安全与 HID 标志生效。
 
 ## HID 报告
 

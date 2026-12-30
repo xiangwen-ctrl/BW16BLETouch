@@ -3,7 +3,8 @@
 #include <string.h>
 
 BW16BLETouch touch;
-const char help[] = "status | size W H | rotation DEG | pixel X Y | tap X Y | longpress X Y MS | swipe X1 Y1 X2 Y2 MS STEPS";
+const char help[] =
+    "status | info | clearbonds | interval MIN MAX | size W H | rotation DEG | pixel X Y | tap X Y | longpress X Y MS | swipe X1 Y1 X2 Y2 MS STEPS";
 
 void execute(char* line) {
     char* cmd = strtok(line, " \t");
@@ -23,6 +24,22 @@ void execute(char* line) {
     if (!strcmp(cmd, "status") && !count) {
         Serial.println(touch.isConnected() ? "connected" : "disconnected");
         return;
+    } else if (!strcmp(cmd, "info") && !count) {
+        Serial.print("connected=");
+        Serial.print(touch.isConnected() ? 1 : 0);
+        Serial.print(" auth=");
+        Serial.print(touch.isAuthenticated() ? 1 : 0);
+        Serial.print(" ready=");
+        Serial.print(touch.isReady() ? 1 : 0);
+        Serial.print(" interval_ms=");
+        Serial.print(touch.connIntervalMs(), 2);
+        Serial.print(" bonds=");
+        Serial.println(touch.bondCount());
+        return;
+    } else if (!strcmp(cmd, "clearbonds") && !count) {
+        ok = touch.clearBonds();
+    } else if (!strcmp(cmd, "interval") && count == 2) {
+        ok = touch.requestConnInterval(float(args[0]), float(args[1]));
     } else if (!strcmp(cmd, "size") && count == 2) {
         ok = touch.setScreenResolution(args[0], args[1]);
     } else if (!strcmp(cmd, "rotation") && count == 1) {
