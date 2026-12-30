@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  arduino-lint:
+    name: Arduino Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/arduino-lint-action@v2
+        with:
+          compliance: strict
+          library-manager: update
+
+  host-tests:
+    name: Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build host tests
+        run: |
+          cmake -S tests -B build/tests
+          cmake --build build/tests
+      - name: Run CTest
+        run: ctest --test-dir build/tests --output-on-failure
+
+  gesture-lab:
+    name: Gesture Lab Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: |
+          python -m pip install --upgrade pip playwright
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            python -m playwright install chrome
+          fi
+      - name: Run Chrome CDP gesture verification
+        run: python tools/gesture-lab/verify.py
+
+  compile-examples:
+    name: Compile Examples (AmebaD ${{ matrix.core }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: "3.1.7"
+            url: "https://github.com/ambiot/ambd_arduino/raw/master/Arduino_package/package_realtek.com_amebad_index.json"
+            install: "realtek:AmebaD@3.1.7"
+          - core: "3.2.0-early"
+            url: "https://github.com/Ameba-AIoT/ameba-arduino-d/raw/dev/Arduino_package/package_realtek_amebad_early_index.json"
+            install: "realtek:AmebaD"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install AmebaD core (${{ matrix.core }})
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "${{ matrix.url }}"
+          arduino-cli core update-index
+          arduino-cli core install "${{ matrix.install }}"
+      - name: Compile all examples
+        run: |
+          for sketch in examples/*; do
+            if [ -d "$sketch" ]; then
+              echo "::group::Compile $sketch"
+              arduino-cli compile \
+                --fqbn realtek:AmebaD:Ai-Thinker_BW16 \
+                --library . \
+                "$sketch"
+              echo "::endgroup::"
+            fi
+          done

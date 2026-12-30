@@ -20,7 +20,25 @@ public:
     static bool begin(const char* deviceName = "BW16 Touch",
                       const char* manufacturer = "BW16BLETouch");
     static bool isConnected();
+    // True once the active BLE link is encrypted (including Just Works pairing).
+    static bool isAuthenticated();
+    // True when the link is encrypted and the host has enabled HID input notifications.
+    static bool isReady();
     static void end();
+
+    // Current BLE connection interval in milliseconds, or 0.0f when disconnected.
+    static float connIntervalMs();
+    // Request a BLE connection parameter update (interval in ms, 7.5..4000.0).
+    static bool requestConnInterval(float minMs = 7.5f, float maxMs = 15.0f,
+                                    uint16_t latency = 0, uint16_t timeoutMs = 4000);
+
+    // Battery level percentage reported by the Battery Service (0..100, default 100).
+    static bool setBatteryLevel(uint8_t level);
+
+    // Number of bonded hosts stored in flash (0 when BLE is not running).
+    static uint8_t bondCount();
+    // Disconnects any active link and erases all stored BLE bond keys.
+    static bool clearBonds();
 
     // Dimensions of the screenshot in its current orientation.
     static bool setScreenResolution(uint16_t width, uint16_t height);

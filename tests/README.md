@@ -13,3 +13,5 @@ The executable compiles the production touch implementation against a small fake
 On hardware, hold a contact, disconnect the host without calling the library's `end()`, and reconnect the existing pairing. While offline, avoid polling `isConnected()`. On the new link, `moveTo()` and `release()` must both return false. A fresh `tap()` should reach the host.
 
 The `paths` executable checks complete-path validation before pressing, initial/intermediate/final holds, report timestamps, continuous contact, reverse segments, Pixel shortcuts with rotation, legacy swipe equivalence, and disconnects during each gesture phase.
+
+The `ble_state` executable checks HOGP advertising/security defaults, battery level setup, `isAuthenticated()`, `isReady()` (both live CCCD callbacks and bonded CCCD restoration), `connIntervalMs()`, `requestConnInterval()` parameter bounds, automatic low-latency negotiation with retry backoff, `bondCount()`, `clearBonds()`, and 10 consecutive `end()` → `begin()` lifecycle cycles.
