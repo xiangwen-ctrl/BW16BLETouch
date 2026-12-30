@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
   pull_request:
     branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ jobs:
       - uses: arduino/arduino-lint-action@v2
         with:
           compliance: strict
-          library-manager: update
+          library-manager: submit
 
   host-tests:
     name: Host Unit Tests
