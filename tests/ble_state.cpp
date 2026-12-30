@@ -55,6 +55,22 @@ int main() {
     assert(fakeGap().ioCap == GAP_IO_CAP_NO_INPUT_NO_OUTPUT);
     assert(fakeGap().secReqEnable && fakeGap().secReqFlags == fakeGap().authFlags);
     assert(BLEHIDDev.inputChr.cccdCb != nullptr);
+    assert(!BLEHIDDev.reportMap.empty() && BLEHIDDev.reportMap.size() <= 230);
+    // Verify Feature Report ID 2 (Contact Count Maximum = 2) is registered on HID service.
+    BLECharacteristic* featureChr = nullptr;
+    for (uint8_t i = 0; i < MAX_NUM_CHARS; ++i) {
+        BLECharacteristic* c = BLEHIDDev.hidService().getCharacteristic(i);
+        if (!c) break;
+        if (c->getUUID() == BLEUUID(REPORT_CHAR_UUID) &&
+            c->getReportRefID() == 2 && c->getReportRefType() == 0x03) {
+            featureChr = c;
+            break;
+        }
+    }
+    assert(featureChr != nullptr);
+    assert(featureChr->readData8() == BW16BLETouch::maxContacts);
+    assert(featureChr->properties == GATT_CHAR_PROP_READ);
+    assert(featureChr->permissions == GATT_PERM_READ_ENCRYPTED_REQ);
     assert(touch.setBatteryLevel(100) && BLEHIDDev.battLevel == 100);
 
     // Unencrypted link: connected, not authenticated, not ready, no auto conn update.

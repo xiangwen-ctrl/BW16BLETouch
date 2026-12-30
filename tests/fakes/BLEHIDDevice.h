@@ -6,7 +6,7 @@
 #include <cstring>
 #include <vector>
 
-using Report = std::array<uint8_t, 7>;
+using Report = std::array<uint8_t, 13>;
 extern std::vector<Report> reports;
 
 struct FakeHid {
@@ -17,6 +17,7 @@ struct FakeHid {
     uint8_t hidFlags = 0;
     uint8_t battLevel = 0;
     int setBattCalls = 0;
+    std::vector<uint8_t> reportMap;
 
     BLEService hidSvc;
     BLEService battSvc;
@@ -37,7 +38,9 @@ struct FakeHid {
         hidCountry = country;
         hidFlags = flags;
     }
-    void setReportMap(uint8_t*, size_t) {}
+    void setReportMap(uint8_t* ptr, size_t len) {
+        reportMap.assign(ptr, ptr + len);
+    }
     void setModelString(const char*) {}
     void setManufacturerString(const char*) {}
     void setBattLevel(uint8_t level) {

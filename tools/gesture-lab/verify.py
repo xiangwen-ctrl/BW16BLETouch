@@ -42,6 +42,18 @@ def run_layout(browser, width, height, dpr):
         selector, n = (".row",3) if mode=="drag" else ("circle",4)
         return [center(selector,i) for i in range(n)]
 
+    def touch_ids(kind, id_points=(), ms=1):
+        nonlocal clock
+        clock += ms
+        cdp.send("Input.dispatchTouchEvent", dict(type=kind, timestamp=clock/1000,
+                 touchPoints=[dict(x=x, y=y, id=pid) for pid, (x, y) in id_points]))
+
+    def dual_line(a0, a1, b0, b1, n=10, ms=15):
+        for k in range(1, n+1):
+            pa = tuple(u + (v - u) * k / n for u, v in zip(a0, a1))
+            pb = tuple(u + (v - u) * k / n for u, v in zip(b0, b1))
+            touch_ids("touchMove", [(1, pa), (2, pb)], ms)
+
     def check(name, ok, reason=None):
         status = page.locator("#status")
         assert status.get_attribute("data-ok")==str(ok).lower(), (name,status.inner_text(),page.evaluate("reports.at(-1)?.events.map(e=>e.ms)"))
@@ -147,6 +159,259 @@ def run_layout(browser, width, height, dpr):
         path("path",variation="cancel");check("repeat_cancel_"+str(n),False)
         path("relay",710,470);check("repeat_recover_"+str(n),True)
 
+    # Two-finger pinch-out (zoom in) scenarios (circles order: A1, A2, B1, B2).
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, a2, b1, b2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_valid", True)
+    assert page.evaluate("reports.at(-1).scaleRatio") >= 1.8
+
+    # Swapped finger order (pointer 1 on B1, pointer 2 on A1) must still pass.
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, b1), (2, a1)])
+    dual_line(b1, b2, a1, a2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_swapped_fingers", True)
+
+    # Exact SYNC_MS (250 ms) arrival skew boundary: 249, 250, 251 ms.
+    for skew_ms in (249, 250, 251):
+        a1, a2, b1, b2 = begin("pinch")
+        touch_ids("touchStart", [(1, a1)], 10)
+        touch_ids("touchStart", [(1, a1), (2, b1)], skew_ms)
+        dual_line(a1, a2, b1, b2, n=8, ms=15)
+        touch_ids("touchEnd", [], 15)
+        obs = page.evaluate("""(() => {
+            const downs = reports.at(-1).events.filter(e => e.type === 'pointerdown');
+            return downs[1].timeStamp - downs[0].timeStamp;
+        })()""")
+        assert abs(obs - skew_ms) <= 0.2, (skew_ms, obs)
+        check("pinch_down_sync_" + str(skew_ms), obs <= 250, None if obs <= 250 else "按下时间差")
+        results[-1]["observed_down_skew_ms"] = round(obs, 2)
+
+    # Exact SYNC_MS (250 ms) release skew boundary: 249, 250, 251 ms.
+    for skew_ms in (249, 250, 251):
+        a1, a2, b1, b2 = begin("pinch")
+        touch_ids("touchStart", [(1, a1), (2, b1)], 10)
+        dual_line(a1, a2, b1, b2, n=8, ms=15)
+        touch_ids("touchEnd", [(2, b2)], 15)
+        touch_ids("touchEnd", [], skew_ms)
+        obs = page.evaluate("""(() => {
+            const ups = reports.at(-1).events.filter(e => e.type === 'pointerup');
+            return ups[1].timeStamp - ups[0].timeStamp;
+        })()""")
+        assert abs(obs - skew_ms) <= 0.2, (skew_ms, obs)
+        check("pinch_up_sync_" + str(skew_ms), obs <= 250, None if obs <= 250 else "抬起时间差")
+        results[-1]["observed_up_skew_ms"] = round(obs, 2)
+
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1)])
+    line(a1, a2, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_single_finger", False, "双指")
+
+    a1, a2, b1, b2 = begin("pinch")
+    bad_a1 = (a1[0], a1[1] - 60)
+    touch_ids("touchStart", [(1, bad_a1), (2, b1)])
+    dual_line(bad_a1, a2, b1, b2, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_wrong_start", False, "起点")
+
+    a1, a2, b1, b2 = begin("pinch")
+    mid_a = ((a1[0] + a2[0]) / 2, a1[1])
+    mid_b = ((b1[0] + b2[0]) / 2, b1[1])
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, mid_a, b1, mid_b, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_insufficient_spread", False)
+
+    # Sparse / teleporting directly from start gates to end gates without interior moves.
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, a2), (2, b2)], 100)
+    touch_ids("touchEnd", [], 20)
+    check("pinch_sparse", False, "中间移动")
+
+    # One finger veers outside corridor mid-pinch.
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, (mid_a[0], mid_a[1] - 45)), (2, mid_b)], 40)
+    dual_line((mid_a[0], mid_a[1] - 45), a2, mid_b, b2, n=5, ms=20)
+    touch_ids("touchEnd", [], 20)
+    check("pinch_out_of_lane", False, "偏离")
+
+    # Second finger lands outside arena (on h1).
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1)])
+    touch_ids("touchStart", [(1, a1), (2, center("h1", 0))], 20)
+    line(a1, a2, n=5, ms=20)
+    touch_ids("touchEnd", [], 20)
+    check("pinch_second_outside_arena", False, "测试区外")
+
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, mid_a, b1, mid_b, n=5, ms=20)
+    touch_ids("touchEnd", [(2, mid_b)], 20)
+    touch_ids("touchMove", [(2, b2)], 20)
+    touch_ids("touchEnd", [], 20)
+    check("pinch_early_lift_one", False, "提前")
+
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchStart", [(1, a1), (2, b1), (3, ((a1[0] + b1[0]) / 2, a1[1]))], 10)
+    dual_line(a1, a2, b1, b2, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_third_finger", False, "第三")
+
+    # Viewport resize during active two-finger pinch.
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    page.set_viewport_size({"width": height, "height": width})
+    page.wait_for_function("document.querySelector('#status').dataset.ok==='false'")
+    touch_ids("touchEnd", [])
+    check("pinch_resize_mid", False, "尺寸改变")
+    page.set_viewport_size({"width": width, "height": height})
+    page.wait_for_timeout(80)
+
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchCancel", [], 20)
+    check("pinch_cancel", False, "取消")
+
+    a1, a2, b1, b2 = begin("pinch")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, a2, b1, b2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinch_recover", True)
+
+    # Two-finger pinch-in (zoom out / contract) scenarios.
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, a2, b1, b2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinchin_valid", True)
+    ratio_in = page.evaluate("reports.at(-1).scaleRatio")
+    assert 0 < ratio_in <= 0.55, ratio_in
+
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, b1), (2, a1)])
+    dual_line(b1, b2, a1, a2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinchin_swapped_fingers", True)
+
+    a1, a2, b1, b2 = begin("pinchin")
+    mid_a = ((a1[0] + a2[0]) / 2, a1[1])
+    mid_b = ((b1[0] + b2[0]) / 2, b1[1])
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, mid_a, b1, mid_b, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinchin_insufficient_contract", False)
+
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, a2), (2, b2)], 100)
+    touch_ids("touchEnd", [], 20)
+    check("pinchin_sparse", False, "中间移动")
+
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, (mid_a[0], mid_a[1] + 45)), (2, mid_b)], 40)
+    dual_line((mid_a[0], mid_a[1] + 45), a2, mid_b, b2, n=5, ms=20)
+    touch_ids("touchEnd", [], 20)
+    check("pinchin_out_of_lane", False, "偏离")
+
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchCancel", [], 20)
+    check("pinchin_cancel", False, "取消")
+
+    a1, a2, b1, b2 = begin("pinchin")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, a2, b1, b2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("pinchin_recover", True)
+
+    # Two-finger parallel swipe scenarios (circles order: A1, A2, B1, B2).
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, a2, b1, b2, n=10, ms=20)
+    touch_ids("touchEnd", [])
+    check("twoswipe_valid", True)
+
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1)])
+    line(a1, a2, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("twoswipe_single_finger", False, "双指")
+
+    a1, a2, b1, b2 = begin("twoswipe")
+    center_top = ((a2[0] + b2[0]) / 2, a2[1])
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, (center_top[0] - 8, a2[1]), b1, (center_top[0] + 8, b2[1]), n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("twoswipe_converge", False)
+
+    # Two-finger swipe diverging (spreading apart > 1.55x).
+    a1, a2, b1, b2 = begin("twoswipe")
+    span0 = abs(b1[0] - a1[0])
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, (max(4, a2[0] - span0 * 0.38), a2[1]),
+              b1, (min(width - 4, b2[0] + span0 * 0.38), b2[1]), n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("twoswipe_diverge", False)
+
+    # Two-finger swipe sparse / teleporting without interior move samples.
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, a2), (2, b2)], 100)
+    touch_ids("touchEnd", [], 20)
+    check("twoswipe_sparse", False, "中间移动")
+
+    # One finger veers outside its parallel corridor.
+    a1, a2, b1, b2 = begin("twoswipe")
+    mid_a = (a1[0], (a1[1] + a2[1]) / 2)
+    mid_b = (b1[0], (b1[1] + b2[1]) / 2)
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchMove", [(1, (mid_a[0] - 42, mid_a[1])), (2, mid_b)], 40)
+    dual_line((mid_a[0] - 42, mid_a[1]), a2, mid_b, b2, n=5, ms=20)
+    touch_ids("touchEnd", [], 20)
+    check("twoswipe_out_of_lane", False, "偏离")
+
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    dual_line(a1, mid_a, b1, mid_b, n=5, ms=20)
+    touch_ids("touchEnd", [(2, mid_b)], 20)
+    touch_ids("touchMove", [(2, b2)], 20)
+    touch_ids("touchEnd", [], 20)
+    check("twoswipe_early_lift_one", False, "提前")
+
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    touch_ids("touchStart", [(1, a1), (2, b1), (3, center("h1", 0))], 10)
+    dual_line(a1, a2, b1, b2, n=8, ms=20)
+    touch_ids("touchEnd", [])
+    check("twoswipe_third_finger", False, "第三")
+
+    a1, a2, b1, b2 = begin("twoswipe")
+    touch_ids("touchStart", [(1, a1), (2, b1)])
+    page.locator("#reset").evaluate("(button)=>button.click()")
+    touch_ids("touchEnd", [])
+    prior_multi = page.evaluate("({passed:reports.at(-1).passed, reason:reports.at(-1).reason})")
+    assert not prior_multi["passed"] and prior_multi["reason"] == "测试被重置"
+    results.append(dict(layout=[width,height,dpr],case="twoswipe_reset_mid",expected_accept=False,verdict=prior_multi["reason"]))
+
+    # Repeated two-finger cancel + recovery (3 rounds).
+    for n in range(3):
+        a1, a2, b1, b2 = begin("twoswipe")
+        touch_ids("touchStart", [(1, a1), (2, b1)])
+        touch_ids("touchCancel", [], 20)
+        check("twoswipe_repeat_cancel_" + str(n), False, "取消")
+        a1, a2, b1, b2 = begin("twoswipe")
+        touch_ids("touchStart", [(1, a1), (2, b1)])
+        dual_line(a1, a2, b1, b2, n=8, ms=15)
+        touch_ids("touchEnd", [])
+        check("twoswipe_repeat_recover_" + str(n), True)
+
     with page.expect_download() as ev: page.locator("#download").click()
     saved=json.loads(Path(ev.value.path()).read_text(encoding="utf8"))
     expected=results[initial_count:]
@@ -157,7 +422,20 @@ def run_layout(browser, width, height, dpr):
         test["event_count"]=len(r["events"])
         if test["expected_accept"]:
             assert r["events"][-1]["type"]=="pointerup"
-            assert len({e["id"] for e in r["events"]})==1
+            is_multi = r["mode"] in ("pinch", "pinchin", "twoswipe")
+            ids = {e["id"] for e in r["events"]}
+            assert len(ids) == (2 if is_multi else 1)
+            if is_multi:
+                for pid in ids:
+                    ptypes = [e["type"] for e in r["events"] if e["id"] == pid]
+                    assert ptypes[0] == "pointerdown" and ptypes[-1] == "pointerup"
+                    assert "pointermove" in ptypes
+                if r["mode"] == "pinch":
+                    assert r["scaleRatio"] is not None and r["scaleRatio"] >= 1.8
+                elif r["mode"] == "pinchin":
+                    assert r["scaleRatio"] is not None and 0 < r["scaleRatio"] <= 0.55
+                else:
+                    assert r["scaleRatio"] is None
         if r["mode"]=="drag":
             assert r["order"]==(["B","C","A"] if test["expected_accept"] else ["A","B","C"])
     assert not errors, errors

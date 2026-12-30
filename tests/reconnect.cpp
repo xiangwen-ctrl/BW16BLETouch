@@ -10,7 +10,7 @@ bool linkUp = false;
 bool stackReady = false;
 unsigned long nowMs = 0;
 unsigned long reconnectAt = 0;
-std::vector<std::array<uint8_t,7>> reports;
+std::vector<Report> reports;
 
 // The same peer returns on the same peripheral slot. No sketch API runs
 // while the link is down, even when the transition occurs during delay().

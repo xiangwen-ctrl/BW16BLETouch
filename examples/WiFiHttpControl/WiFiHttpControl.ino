@@ -232,7 +232,7 @@ void startMdns() {
     char txtBuf[128];
     memset(txtBuf, 0, sizeof(txtBuf));
     TXTRecordCreate(&txt, sizeof(txtBuf), txtBuf);
-    TXTRecordSetValue(&txt, "ver", 5, "0.6.0");
+    TXTRecordSetValue(&txt, "ver", 5, "1.0.0");
     TXTRecordSetValue(&txt, "proto", 4, "http");
 
     char domain[] = "local";
@@ -462,16 +462,19 @@ void gestureRequest(int client, char* pathAndQuery) {
             return;
         }
     }
+    enum GestureKind { kTap, kLongPress, kSwipe, kPinch, kTwoSwipe } kind = kTap;
     unsigned count = 0;
-    if (!strncmp(path, "/tap/", 5)) { count = 2; path += 4; }
-    else if (!strncmp(path, "/longpress/", 11)) { count = 3; path += 10; }
-    else if (!strncmp(path, "/swipe/", 7)) { count = 6; path += 6; }
+    if (!strncmp(path, "/tap/", 5)) { kind = kTap; count = 2; path += 4; }
+    else if (!strncmp(path, "/longpress/", 11)) { kind = kLongPress; count = 3; path += 10; }
+    else if (!strncmp(path, "/swipe/", 7)) { kind = kSwipe; count = 6; path += 6; }
+    else if (!strncmp(path, "/pinch/", 7)) { kind = kPinch; count = 6; path += 6; }
+    else if (!strncmp(path, "/twoswipe/", 10)) { kind = kTwoSwipe; count = 7; path += 9; }
     else {
         respond(client, "404 Not Found", "text/plain", "Unknown gesture");
         return;
     }
 
-    uint16_t a[6] = {};
+    uint16_t a[7] = {};
     for (unsigned i = 0; i < count; ++i) {
         if (!takeNumber(path, a[i])) {
             respond(client, "400 Bad Request", "text/plain", "Expected decimal arguments");
@@ -480,7 +483,8 @@ void gestureRequest(int client, char* pathAndQuery) {
     }
 
     BW16BLETouch::Easing easing = BW16BLETouch::Easing::Linear;
-    if (count == 6 && *path == '/') {
+    const bool hasEasing = (kind == kSwipe || kind == kPinch || kind == kTwoSwipe);
+    if (hasEasing && *path == '/') {
         if (!parseEasingName(path + 1, easing)) {
             respond(client, "400 Bad Request", "text/plain", "Invalid easing name");
             return;
@@ -488,9 +492,25 @@ void gestureRequest(int client, char* pathAndQuery) {
         path += strlen(path);
     }
 
-    if (*path || a[0] >= width || a[1] >= height ||
-        (count == 3 && !a[2]) ||
-        (count == 6 && (a[2] >= width || a[3] >= height || !a[5] || a[5] > a[4]))) {
+    bool valid = !*path;
+    if (kind == kTap) {
+        valid = valid && a[0] < width && a[1] < height;
+    } else if (kind == kLongPress) {
+        valid = valid && a[0] < width && a[1] < height && a[2] > 0;
+    } else if (kind == kSwipe) {
+        valid = valid && a[0] < width && a[1] < height && a[2] < width && a[3] < height &&
+                a[5] > 0 && a[5] <= a[4];
+    } else if (kind == kPinch) {
+        const uint32_t s1h0 = a[2] / 2U, s1h1 = a[2] - s1h0;
+        const uint32_t s2h0 = a[3] / 2U, s2h1 = a[3] - s2h0;
+        valid = valid && a[2] > 0 && a[3] > 0 && a[5] > 0 && a[5] <= a[4] &&
+                a[1] < height && a[0] >= s1h0 && uint32_t(a[0]) + s1h1 < width &&
+                a[0] >= s2h0 && uint32_t(a[0]) + s2h1 < width;
+    } else {
+        valid = valid && a[0] < width && a[1] < height && a[2] < width && a[3] < height &&
+                a[4] > 0 && a[6] > 0 && a[6] <= a[5];
+    }
+    if (!valid) {
         respond(client, "400 Bad Request", "text/plain", "Invalid coordinates, duration or steps");
         return;
     }
@@ -502,14 +522,21 @@ void gestureRequest(int client, char* pathAndQuery) {
 
     bool ok = units == BW16BLETouch::Units::Hid || touch.setScreenResolution(width, height);
     const char* result = "Tap submitted";
-    if (count == 2) {
+    if (kind == kTap) {
         ok = ok && touch.startTap(a[0], a[1], 60, units);
-    } else if (count == 3) {
+    } else if (kind == kLongPress) {
         ok = ok && touch.startLongPress(a[0], a[1], a[2], units);
         result = "Long press submitted";
-    } else {
+    } else if (kind == kSwipe) {
         ok = ok && touch.startSwipe(a[0], a[1], a[2], a[3], a[4], a[5], units, easing);
         result = "Swipe submitted";
+    } else if (kind == kPinch) {
+        ok = ok && touch.startPinch(a[0], a[1], a[2], a[3], a[4], a[5], units, easing);
+        result = "Pinch submitted";
+    } else {
+        ok = ok && touch.startTwoFingerSwipe(a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+                                             units, easing);
+        result = "Two-finger swipe submitted";
     }
     if (ok && syncWait) {
         while (touch.update()) delay(1);
@@ -612,7 +639,7 @@ void handleUdpDiscovery() {
     IPAddress ip = WiFi.localIP();
     char reply[192];
     int len = snprintf(reply, sizeof(reply),
-                       "BW16TOUCH v=0.6.0 proto=http port=%u service=%s host=%s.local ip=%u.%u.%u.%u "
+                       "BW16TOUCH v=1.0.0 proto=http port=%u service=%s host=%s.local ip=%u.%u.%u.%u "
                        "ble_ready=%d interval_ms=%.2f busy=%d\n",
                        unsigned(kHttpPort), instanceName, mdnsHost,
                        unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]),

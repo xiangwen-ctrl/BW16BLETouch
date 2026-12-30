@@ -1,8 +1,17 @@
 # BW16BLETouch
 
-[English](README.md) · 简体中文
+[English](README.md) · 简体中文 · [更新日志](CHANGELOG.md)
 
-让 Ai-Thinker BW16（RTL8720DN / AmebaD）作为单指 BLE HID 触摸屏，向 Android 发送绝对坐标触控。草图可以按屏幕比例或截图像素执行点击、双击、长按、滑动和拖拽。库使用板卡包内置的 AmebaBLE，坐标原点在左上角。
+让 Ai-Thinker BW16（RTL8720DN / AmebaD）作为**单指与双指多点触控 BLE HID 触摸屏**，向 Android 发送绝对坐标触控。草图可以按 HID 逻辑坐标或截图像素执行阻塞或非阻塞的点击、双击、长按、滑动、路径拖拽、双指缩放与双指平行滑动。库使用板卡包内置的 AmebaBLE，坐标原点在左上角。
+
+## 架构概览
+
+```mermaid
+flowchart LR
+    A["Arduino 草图<br/>BasicTouch / MultiTouch<br/>Serial / HTTP / TCP"] --> B["BW16BLETouch 核心<br/>坐标与旋转映射<br/>零堆异步缓动引擎"]
+    B --> C["AmebaD BLE HOGP<br/>13B 双指输入报告 (ID 1)<br/>Feature 最大触点=2 (ID 2)"]
+    C -->|"BLE 5.0 LE SC<br/>7.5–15 ms 间隔"| D["Android 主机<br/>Linux hid-multitouch<br/>ABS_MT_SLOT 0..1"]
+```
 
 ## 在自己的草图中点击屏幕中心
 
@@ -30,8 +39,8 @@ void loop() {
 ```
 
 1. 在 Arduino IDE 安装 Realtek **AmebaD 3.1.7**（或 **3.2.0**）板卡包，并选择 **Ai-Thinker BW16 (RTL8720DN)**。首次配置可参考 [Realtek BW16 安装指南](https://ameba-doc-arduino-sdk.readthedocs-hosted.com/en/latest/ameba_d/bw16-typeb/Getting_Started/Getting%20Started%20with%20BW16.html)。
-2. 从 [v0.6.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.6.0) 下载 `BW16BLETouch-0.6.0.zip`，选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
-3. 新建草图，粘贴以上代码，选择 BW16 的 USB 串口并上传。按 RST 后，在 Android 系统蓝牙设置中配对 **BW16 Touch**。
+2. 从 [v1.0.0 发布页](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v1.0.0) 下载 `BW16BLETouch-1.0.0.zip`（收录后也可直接在 Arduino Library Manager 搜索安装），选择「项目 → 加载库 → 添加 .ZIP 库」。手动安装时，将仓库目录放到草图簿的 `libraries/BW16BLETouch` 下，确保目录内直接包含 `library.properties`。
+3. 新建草图，粘贴以上代码，选择 BW16 的 USB 串口并上传。按 RST 后，在 Android 系统蓝牙设置中配对 **BW16 Touch**（从 v0.x 升级至 v1.0.0 请先**取消旧配对并重新配对一次**，使 Android 刷新新的双指 HID Report Map）。
 4. 打开绘图或触点测试页面，将 Arduino 串口监视器设为 **115200**，发送字母 `t`。屏幕中心应收到一次点击。自己的按钮或定时器可以直接调用同一个 `touch.tap()`。
 
 ### 用截图像素执行手势
@@ -90,6 +99,30 @@ if (shouldStop && touch.isBusy()) {
 
 `startSwipePath()` 会将最多 `BW16BLETouch::maxAsyncPathPoints`（`16`）个映射后的路标点拷贝至静态内部缓冲区（零堆分配），调用返回后无需继续保持外部数组存活；阻塞版 `swipePath()` 仍保持无路标点数上限。
 
+### 双指多点触控（缩放与双指滑动）
+
+```cpp
+// 以 1080 × 2400 截图坐标为例，围绕中心 (540, 1200) 放大与缩小：
+touch.pinchPixel(540, 1200, 220, 760, 500, 25, BW16BLETouch::Easing::EaseInOut);
+touch.pinchPixel(540, 1200, 760, 220, 500, 25, BW16BLETouch::Easing::EaseInOut);
+
+// 双指平行上滑（双指间距 240 px）：
+touch.twoFingerSwipePixel(540, 1650, 540, 750, 240, 500, 25, BW16BLETouch::Easing::EaseInOut);
+
+// 非阻塞版本（由 loop() 中 touch.update() 推进，可随时 touch.cancel() 同时抬起双指）：
+touch.startPinchPixel(540, 1200, 220, 760, 500, 25, BW16BLETouch::Easing::EaseInOut);
+touch.startTwoFingerSwipePixel(540, 1650, 540, 750, 240, 500, 25);
+
+// 底层分指原语（fingerId 取 0 或 1），用于自定义斜角、旋转或错峰多指轨迹：
+touch.pressFingerPixel(0, 420, 1200);
+touch.pressFingerPixel(1, 660, 1200);
+touch.moveFingerPixel(0, 320, 1100);
+touch.moveFingerPixel(1, 760, 1300);
+touch.releaseAll(); // 在同一帧 HID 报告中同时抬起两指
+```
+
+`pinch()` 围绕 `(centerX, centerY)` 水平对称放置两指：`startSpan < endSpan` 为双指外扩放大，`startSpan > endSpan` 为双指捏合缩小。`twoFingerSwipe()` 按滑动方向的垂直方向对称排布两指（竖滑时水平排布、横滑时垂直排布、斜滑时正交排布）。按下前会先完成全部四个起终点坐标的越界与旋转校验；执行中调用 `cancel()`、`end()` 或 `clearBonds()` 会在单帧内同时抬起两指。
+
 ## API 参考
 
 库使用 AmebaD 的全局 BLE 外设和 HID 服务。所有实例共享一套状态，在同一个任务中顺序调用，勿与另一个直接管理 `BLE` 的外设库并用。阻塞式手势会等待直到提交抬起帧或检测到断连；非阻塞式 `start*` 手势共用同一状态机，由 `update()` 驱动。
@@ -107,19 +140,20 @@ if (shouldStop && touch.isBusy()) {
 | `clearBonds()` | 若存在活跃触点则先抬起，清理异步手势状态，断开当前连接并清除全部 BLE 绑定密钥。需在 BLE 运行中调用。 |
 | `end()` | 尝试抬起有效触点、清理异步手势状态、断开连接并关闭 BLE 外设。可再次 begin。当前运行期内保留尺寸和旋转设置。 |
 | `setScreenResolution(w, h)`、`setRotation(degrees)` | 配置坐标映射。角度仅接受 0、90、180、270；使用 uint16_t 容纳 270。按下期间或异步手势执行期间拒绝改变映射。 |
-| `press(x, y, units)` | 开始一个触点。已有触点或 `isBusy()` 为真时返回 false。 |
-| `moveTo(x, y, units)` | 将当前按下的触点移动到绝对位置。`isBusy()` 为真时返回 false。 |
-| `release()` | 在最后报告的位置抬起。需要已有触点且非异步手势状态。 |
+| `press(x, y, units)`、`moveTo(x, y, units)`、`release()` | 控制 0 号触点的按下、移动与抬起。`isBusy()` 为真时返回 false。 |
+| `pressFinger(id, x, y, units)`、`moveFinger(id, x, y, units)`、`releaseFinger(id)`、`releaseAll()` | 底层分指触控原语（`id` 为 `0` 或 `1`，受 `maxContacts` 约束）。按需紧凑打包为 1 或 2 触点并行帧；`releaseAll()` 在同一帧内同时抬起所有活跃触点。 |
 | `tap(x, y, holdMs, units)` | 按下后等待并抬起。holdMs 默认 60。 |
 | `doubleTap(x, y, intervalMs, units)` | 两次各按住 60 ms 的点击。intervalMs 从首次抬起算到第二次按下，默认 120。 |
 | `longPress(x, y, holdMs, units)` | 默认按住 800 ms。长按阈值由 Android 和应用决定。 |
 | `swipe(x1, y1, x2, y2, durationMs, steps, units, easing)` | 按下、按所选 `Easing`（`Linear` / `EaseInOut` / `EaseIn` / `EaseOut`）插值移动到终点、抬起。默认 400 ms、20 步、线性。两个端点均在按下前校验，要求 1 ≤ steps ≤ durationMs。 |
-| `startTap`、`startDoubleTap`、`startLongPress`、`startSwipe`、`startLongPressDrag`、`startSwipePath` | 对应定时手势的非阻塞版本（均提供 `*Pixel` 简写）。完成校验并发送首帧按下后立即返回，由 `update()` 推进。 |
+| `pinch(cx, cy, startSpan, endSpan, durationMs, steps, units, easing)` | 校验全部四个起终点后双指同时按下，围绕 `(cx, cy)` 水平对称按 `Easing` 插值缩放，结束后同时抬起。 |
+| `twoFingerSwipe(x1, y1, x2, y2, fingerSpan, durationMs, steps, units, easing)` | 按垂直于滑动方向排布间距为 `fingerSpan` 的双指，同步插值平行滑动后同时抬起。 |
+| `startTap`、`startDoubleTap`、`startLongPress`、`startSwipe`、`startLongPressDrag`、`startSwipePath`、`startPinch`、`startTwoFingerSwipe` | 所有单指与双指定时手势的非阻塞版本（均提供 `*Pixel` 简写）。完成校验并发送首帧按下后立即返回，由 `update()` 推进。 |
 | `update()` | 推进当前非阻塞手势并执行 BLE 链路维护。手势仍在进行时返回 `true`，空闲或完成后返回 `false`。 |
-| `cancel()` | 立即取消正在执行的非阻塞手势，若当前处于按下状态则在最后坐标发送抬手帧。确实取消了手势返回 `true`，空闲返回 `false`。 |
+| `cancel()` | 立即取消正在执行的非阻塞手势，若当前处于按下状态则在最后坐标发送抬手帧（双指手势同时抬起两指）。确实取消了手势返回 `true`，空闲返回 `false`。 |
 | `isBusy()` | 当前活动 BLE 链路上是否有非阻塞手势正在执行。 |
 
-所有带 `units` 的方法默认使用 `Units::Hid`，缓动曲线默认 `Easing::Linear`，显式传入 `Units::Pixels` 可使用像素坐标。另有 `pressPixel`、`moveToPixel`、`tapPixel`、`doubleTapPixel`、`longPressPixel`、`swipePixel`、`longPressDragPixel`、`swipePathPixel` 以及对应的 `startTapPixel`、`startDoubleTapPixel`、`startLongPressPixel`、`startSwipePixel`、`startLongPressDragPixel`、`startSwipePathPixel` 简写。
+所有带 `units` 的方法默认使用 `Units::Hid`，缓动曲线默认 `Easing::Linear`，显式传入 `Units::Pixels` 可使用像素坐标。另有 `pressPixel`、`moveToPixel`、`pressFingerPixel`、`moveFingerPixel`、`tapPixel`、`doubleTapPixel`、`longPressPixel`、`swipePixel`、`longPressDragPixel`、`swipePathPixel`、`pinchPixel`、`twoFingerSwipePixel` 以及对应的 `startTapPixel`、`startDoubleTapPixel`、`startLongPressPixel`、`startSwipePixel`、`startLongPressDragPixel`、`startSwipePathPixel`、`startPinchPixel`、`startTwoFingerSwipePixel` 简写。
 
 
 手势的时长、间隔和步数参数为 uint16_t。建议先按每 15–30 ms 一步调试滑动。成功返回 true 表示调用已向本地 BLE 栈提交所需报告。AmebaBLE 的 `inputReport()` 返回 void，无法提供主机接收确认。断连、坐标越界、未配置像素尺寸或触点状态不匹配时返回 false。分步拖拽中若移动参数有误，仍可在最后有效位置调用 `release()`。库会根据蓝牙栈的断连通知让旧触点失效，即使草图在离线期间没有调用库。重连后请重新按下。
@@ -153,9 +187,13 @@ if (shouldStop && touch.isBusy()) {
 
 演示长按拖动、折线路径，以及带起点长按和中途停靠的路径。按目标截图修改示例宽高和通用坐标，串口发送 `d`、`p` 或 `h` 触发。
 
+### [MultiTouch](examples/MultiTouch/MultiTouch.ino)
+
+演示非阻塞双指放大（`i`）、双指缩小（`o`）、双指平行上/下滑（`u` / `d`）、手动分指控制（`m`）以及中途取消（`c`），串口发送对应单字母即可触发。
+
 ### [SerialCommand](examples/SerialCommand/SerialCommand.ino)
 
-串口监视器设为 115200 波特率，行尾选择「换行」。每行一条命令，内部通过 `touch.update()` 非阻塞推进手势，支持中途发送 `cancel` 取消。`pixel` 使用当前截图坐标，`tap`、`longpress`、`swipe` 使用 HID 逻辑坐标。以下各行可以单独发送。
+串口监视器设为 115200 波特率，行尾选择「换行」。每行一条命令，内部通过 `touch.update()` 非阻塞推进手势，支持中途发送 `cancel` 取消。`pixel`、`pinchpx`、`twoswipepx` 使用当前截图坐标，`tap`、`longpress`、`swipe`、`pinch`、`twoswipe` 使用 HID 逻辑坐标。以下各行可以单独发送。
 
 ```text
 status
@@ -169,6 +207,8 @@ pixel 540 1200
 tap 16384 16384
 longpress 8192 8192 800
 swipe 4096 24576 28672 24576 600 30 easeinout
+pinchpx 540 1200 220 760 500 25 easeinout
+twoswipepx 540 1650 540 750 240 500 25 easeinout
 ```
 
 ### [WiFiHttpControl](examples/WiFiHttpControl/WiFiHttpControl.ino)
@@ -182,9 +222,11 @@ swipe 4096 24576 28672 24576 600 30 easeinout
 | 单击，按住 60 ms | `/tap/X/Y` | `/px/W/H/tap/X/Y` |
 | 长按 | `/longpress/X/Y/MS` | `/px/W/H/longpress/X/Y/MS` |
 | 滑动（可选缓动） | `/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` | `/px/W/H/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` |
+| 双指缩放（可选缓动） | `/pinch/CX/CY/S1/S2/MS/STEPS[/{easing}]` | `/px/W/H/pinch/CX/CY/S1/S2/MS/STEPS[/{easing}]` |
+| 双指滑动（可选缓动） | `/twoswipe/X1/Y1/X2/Y2/SPAN/MS/STEPS[/{easing}]` | `/px/W/H/twoswipe/X1/Y1/X2/Y2/SPAN/MS/STEPS[/{easing}]` |
 | 取消当前手势 | `/cancel` | `/cancel` |
 
-MS 为 1..65535 毫秒，滑动要求 1 ≤ STEPS ≤ MS，可选 `{easing}` 支持 `linear`（默认）、`easeinout`、`easein`、`easeout`。默认采用非阻塞启动并立即返回 HTTP 200（便于中途调用 `POST /cancel` 且避免长手势 HTTP 超时）；如需等待手势完成后再返回可在路径末尾加 `?sync=1`。参数错误返回 400，未知路由返回 404，触控繁忙或未连接返回 409。此示例使用无需登录的明文 HTTP，适合受信任的局域网。
+MS 为 1..65535 毫秒，滑动/缩放要求 1 ≤ STEPS ≤ MS，可选 `{easing}` 支持 `linear`（默认）、`easeinout`、`easein`、`easeout`。默认采用非阻塞启动并立即返回 HTTP 200（便于中途调用 `POST /cancel` 且避免长手势 HTTP 超时）；如需等待手势完成后再返回可在路径末尾加 `?sync=1`。参数错误返回 400，未知路由返回 404，触控繁忙或未连接返回 409。此示例使用无需登录的明文 HTTP，适合受信任的局域网。
 
 将下面的 IP 换成串口显示的地址（或 `Ameba_XXXXXX.local`），示例使用 1080 × 2400 的完整截图。
 
@@ -192,16 +234,18 @@ MS 为 1..65535 毫秒，滑动要求 1 ≤ STEPS ≤ MS，可选 `{easing}` 支
 curl -X POST http://192.168.1.50/px/1080/2400/tap/540/1200
 curl -X POST http://192.168.1.50/px/1080/2400/longpress/270/840/800
 curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30/easeinout
+curl -X POST http://192.168.1.50/px/1080/2400/pinch/540/1200/220/760/500/25/easeinout
+curl -X POST http://192.168.1.50/px/1080/2400/twoswipe/540/1650/540/750/240/500/25/easeinout
 curl -X POST http://192.168.1.50/cancel
 ```
 
 ### [WiFiTcpControl](examples/WiFiTcpControl/WiFiTcpControl.ino)
 
-面向脚本与高频控制的低延迟 TCP 长连接示例（端口 `4211`，开启 `TCP_NODELAY`），复用与 `WiFiHttpControl` 完全一致的 `FlashMemory` Wi-Fi 配置格式、断网自动重连、mDNS（`_bw16touch._tcp`）和 UDP 4210 局域网发现。支持 `ping`、`status`、`info`、`cancel`、`clearbonds`、`interval`、`size`、`rotation`、原始流式 `press`/`move`/`release` 以及带缓动曲线的非阻塞 `tap`/`pixel`/`doubletap`/`longpress`/`swipe`/`drag`。
+面向脚本与高频控制的低延迟 TCP 长连接示例（端口 `4211`，开启 `TCP_NODELAY`），复用与 `WiFiHttpControl` 完全一致的 `FlashMemory` Wi-Fi 配置格式、断网自动重连、mDNS（`_bw16touch._tcp`）和 UDP 4210 局域网发现。支持 `ping`、`status`、`info`、`cancel`、`clearbonds`、`interval`、`size`、`rotation`、原始流式 `press`/`move`/`release`/`releaseall` 以及带缓动曲线的非阻塞 `tap`/`pixel`/`doubletap`/`longpress`/`swipe`/`drag`/`pinch`/`pinchpx`/`twoswipe`/`twoswipepx`。
 
 ## 手势验收页
 
-在 Android 浏览器打开 [tools/gesture-lab/index.html](tools/gesture-lab/index.html)，也可通过局域网提供该页面。[工具说明](tools/gesture-lab/README.md)包含坐标校准、验收阈值和自动化检查方法。页面验收长按排序、连续折线，以及带长按、停靠和折返的路径；导出的 JSON 包含触点 ID、时间、全屏坐标和判定。
+在 Android 浏览器打开 [tools/gesture-lab/index.html](tools/gesture-lab/index.html)，也可通过局域网提供该页面。[工具说明](tools/gesture-lab/README.md)包含坐标校准、验收阈值和 Chrome CDP 自动化回归（3 种视口共 **228 项用例**，含 `249/250/251 ms` 双指按下/抬起同步窗口精确边界）。页面提供 6 项验收任务：长按排序、连续折线、长按折返与停靠、双指放大（比例 ≥ 1.8×）、双指缩小（比例 ≤ 0.55×）以及双指平行滑动；导出的 JSON 包含逐指触点 ID、时间、全屏坐标、缩放比例和判定。
 
 ## 设备配对与排查
 
@@ -215,7 +259,7 @@ curl -X POST http://192.168.1.50/cancel
 | 开发板与板卡包 | Android 主机 | 实测功能 |
 | --- | --- | --- |
 | Ai-Thinker BW16-Kit · AmebaD 3.1.7 | 小米 Pad 6 Pro，竖屏 1800 × 2880 | 串口像素单击、长按、滑动；5 GHz 局域网网页与独立 HTTP 接口各执行三种手势；`longPressDragPixel()` 与 `swipePathPixel()` 路径验收 |
-| Ai-Thinker BW16-Kit · AmebaD 3.2.0-build20260109 | 小米 Pad 6 Pro（Android 15），竖屏 1800 × 2880 | LE Secure Connections（`GAP_SEC_LEVEL_SC_UNAUTHEN`）、`isReady()` CCCD 检测、自动 15.00 ms / 手动 11.25 ms 连接间隔协商、`bondCount()` / `clearBonds()`、连续 10 轮 `end()` → `begin()` 生命周期、冷重启与软重启各 10/10 自动重连、4 种缓动曲线与中途 `cancel()` Android `getevent` 轨迹验收，以及 `FlashMemory` Wi-Fi 配网与 SoftAP/STA 重启和 BLE 绑定共存 |
+| Ai-Thinker BW16-Kit · AmebaD 3.2.0-build20260109 | 小米 Pad 6 Pro（Android 15），竖屏 1800 × 2880 | LE Secure Connections（`GAP_SEC_LEVEL_SC_UNAUTHEN`）、`isReady()` CCCD 检测、自动 15.00 ms / 手动 11.25 ms 连接间隔协商、`bondCount()` / `clearBonds()`、连续 10 轮 `end()` → `begin()` 生命周期、冷重启与软重启各 10/10 自动重连、4 种缓动曲线与中途 `cancel()`、`FlashMemory` Wi-Fi 配网与 SoftAP/STA 重启共存，以及 **v1.0.0 双指多点触控**（`hid-multitouch` `ABS_MT_SLOT 0..1`、`pinch`、`twoFingerSwipe`、中途双槽 `cancel()` 与 `tools/gesture-lab/` 浏览器端到端验收） |
 
 在这六次网络手势测试中，平板浏览器回传的起点和终点换算到屏幕像素后，单轴偏差最大为 0.5 像素。其他设备可按上方三点法校准。四个随库示例均已使用 BW16 板型编译。封装后的 longPressDragPixel()、swipePathPixel() 也已在同一设备上完成长按排序、四点折线和长按折返停靠验收。长按拖动配置起点停留 850 ms，首次移动实测约 903 ms；复合路径配置中途停留 600 ms，路标半径内停留实测约 686 ms（含半径内移动）。每项全程保持一个触点 ID，直至终点抬起。
 
@@ -235,15 +279,24 @@ curl -X POST http://192.168.1.50/cancel
 
 **非阻塞缓动、取消与局域网 HTTP/TCP 实测（v0.6.0）。** 在小米 Pad 6 Pro（Android 15）上运行 `SerialCommand`（`15.00 ms` 连接间隔、`1 ms` 周期调用 `touch.update()`），通过 Android `getevent` 实测 `4000 → 28000`（`600 ms`、30 步）滑动的 4 种曲线（`linear`、`easeinout`、`easein`、`easeout`）均严格单调、起止坐标精确（`4000` 至 `28000`），其中 `easeinout` 在 300 ms 中点精确落在 `16000`（按连接 epoch 缓存已绑定 CCCD 查询结果，消除了 1 kHz 轮询反复读取 FTL Flash 导致的 ~33% FreeRTOS SysTick 变慢问题）。在 `3000 ms` 慢速滑动中途发送 `cancel` 后，Android 立即在当前位置（`X = 9696`）收到 `BTN_TOUCH UP` 且 `isBusy()` 归零，后续 `tap` 正常送达。在 `WiFiHttpControl` 中，通过 `BW16-Touch-Setup`（`http://192.168.1.1`）SoftAP 网页配网写入 `FlashMemory` 并自动重启切入 Station 后，BLE 绑定完好（`bonds = 1`、`ble_ready = 1`、`15.00 ms`），UDP 4210 广播与 mDNS（`_bw16touch._tcp` 与 `Ameba_XXXXXX.local`）均正常发现，实测 `GET /status`（`29.3 ms`）、非阻塞 `POST /px/.../swipe/.../easeinout`（`41.4 ms`）、并发 `409 Touch busy`、中途 `POST /cancel`（`22.5 ms`、Android 立即抬手）及 `?sync=1`（`83.3 ms`）全部通过。烧录 `WiFiTcpControl` 后免重配直接复用 Flash 凭据，UDP/mDNS 正常广播 `proto=tcp`，50 次 TCP 长连接 `ping` RTT 实测 **最小 4.77 ms / 中位数 7.25 ms / P95 10.04 ms**，原生流式 `press`/`move`/`release` 轨迹完整，滑动中途 `info`/`ping`/`cancel` 响应 `8.6–10.9 ms` 且支持新客户端无缝接管。
 
+**双指多点触控实测（v1.0.0）。** 在小米 Pad 6 Pro（Android 15）+ AmebaD `3.2.0-build20260109` 上取消旧配对并重新配对一次后（稳定连接间隔 `15.00 ms`），Linux `hid-multitouch` 准确识别出 `ABS_MT_SLOT` `0..1`、`ABS_MT_POSITION_X/Y` `0..32767` 与 `ABS_MT_TRACKING_ID` `0..65535`。通过 `SerialCommand` + Android `getevent` 验证：单指 `tap` 完全向下兼容（`max_concurrent = 1`）；`pinch` 外扩（`5000 → 17000`、`600 ms`、30 步、`easeinout`）双槽均以 31/31 帧零丢帧精确送达（`13500 → 7500` 与 `18500 → 24500`，`max_concurrent = 2`）并同步抬起；`pinch` 捏合（`18000 → 4000`）与竖向 `twoFingerSwipe`（`24000 → 8000`，间距 `6000`）双槽起止坐标精确；对 `3000 ms` 慢速缩放中途发送 `cancel` 后，双槽立即在当前坐标（`X = 11840` / `20160`）同时收到 `ABS_MT_TRACKING_ID ffffffff` 与 `BTN_TOUCH UP` 且 `isBusy()` 归零。在平板浏览器运行 `tools/gesture-lab/` 验收页，由 BW16 真机分别通过串口和局域网 `WiFiTcpControl` 完成了**双指放大**（实测 **`2.83×`**）、**双指缩小**（实测 **`0.35×`**）、**双指滑动**以及单指**长按排序**回归（`B、C、A`），TCP 指令响应 `11.6–14.3 ms`、`releaseall` `5.7 ms`、中途 `cancel` `10.1 ms`；局域网 `WiFiHttpControl` 验证通过 `v=1.0.0` UDP 发现、`POST /px/.../pinch/...`（异步 `40.5 ms` / `?sync=1` `685.3 ms`）、`POST /px/.../twoswipe/...`（`?sync=1` `641.1 ms`）、并发 `409 Touch busy`、中途 `POST /cancel`（`45.3 ms`）及非法跨度 `400` 校验。
+
 ## HID 报告
 
-使用单指 Digitizers / Touch Screen Report Map，Report ID 为 1。输入帧是 7 字节，依次为 Tip、Contact ID、X 低字节、X 高字节、Y 低字节、Y 高字节、Contact Count。按下和移动用 Tip=1，抬起用 Tip=0。抬起帧仍包含一条记录，因此 Contact Count=1。Report ID 由 GATT Report Reference 携带。保留一字节的保留输出报告及一个输出特征，避免 AmebaD 3.1.7 在初始化零个输出报告时调用 malloc(0)。
+库采用双指并行（Parallel Mode）Digitizers / Touch Screen Report Map，包含 **Report ID 1** 输入报告与 **Report ID 2** Feature 报告：
 
-当前描述符一次只能描述一个触点。`pinch` 需要能携带两个独立 Contact ID 及各自位置、状态的报告，并需在 Android 上重新配对、验证双指的按下、移动与抬起。本版提供单指 API。
+- **输入报告（Report ID 1，共 13 字节，可装入默认 20 字节 ATT Notify 负载）**：
+  - 字节 `0..5`：触点槽 0（`Tip Switch` 1 位 + 7 位填充、`Contact Identifier` 8 位、小端 `X` 16 位 `0..32767`、小端 `Y` 16 位 `0..32767`）。
+  - 字节 `6..11`：触点槽 1（相同 6 字节结构）。
+  - 字节 `12`：`Contact Count`（单指帧为 `1`，双指帧为 `2`）。
+- **Feature 报告（Report ID 2，1 字节，GATT Report Reference Type `0x03`）**：返回 `Contact Count Maximum = 2`（Usage `0x55`），使 Linux/Android `hid-multitouch` 驱动准确分配两个独立触点槽（`ABS_MT_SLOT 0..1`）。
+- **保留输出报告（Report ID 1，1 字节）**：避免 AmebaD 3.1.7 初始化零个输出报告时调用 `malloc(0)`。
+
+单指抬起时清除槽 0 的 `Tip Switch` 且 `Contact Count = 1`；双指同时抬起时在同一帧内同时清除两槽的 `Tip Switch` 且 `Contact Count = 2`。Report ID 由 GATT Report Reference 描述符（`0x2908`）独立携带。
 
 ## 回归测试
 
-[主机回归测试](tests/README.md)覆盖草图两次调用之间的断线重连，以及手势执行期间的断线。
+[主机回归测试](tests/README.md)覆盖断线重连、定时路径、BLE 安全/就绪/绑定/生命周期、缓动曲线与非阻塞 `update()`/`cancel()`，以及双指多点触控描述符、触点打包、`pinch()` 与 `twoFingerSwipe()`。GitHub Actions CI 自动执行 `arduino-lint --compliance strict --library-manager submit`、CMake/CTest 主机单测、Chrome CDP 验收回归，以及 AmebaD 3.1.7 与 3.2.0-early 全示例编译检查。
 
 ## 许可
 

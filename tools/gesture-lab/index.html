@@ -102,6 +102,15 @@
       stroke-linejoin: round;
       stroke-linecap: round;
     }
+    .trace.f2 {
+      stroke: #1a5f8a;
+    }
+    .scale-label {
+      font: bold 15px system-ui;
+      fill: #205b48;
+      text-anchor: middle;
+      dominant-baseline: central;
+    }
     circle {
       fill: white;
       stroke: #42775d;
@@ -142,7 +151,10 @@
     <nav aria-label="手势">
       <button id="drag" aria-pressed="true">长按排序</button
       ><button id="path" aria-pressed="false">折线路径</button
-      ><button id="relay" aria-pressed="false">长按折返与停靠</button>
+      ><button id="relay" aria-pressed="false">长按折返与停靠</button
+      ><button id="pinch" aria-pressed="false">双指放大</button
+      ><button id="pinchin" aria-pressed="false">双指缩小</button
+      ><button id="twoswipe" aria-pressed="false">双指滑动</button>
     </nav>
     <p id="hint"></p>
     <div id="arena">
@@ -174,15 +186,31 @@
       SLOP = 12,
       GATE = 16,
       LANE = 22,
-      DWELL = 400; // ms and CSS pixels
+      DWELL = 400,
+      MULTI_GATE = 24,
+      MULTI_LANE = 26,
+      SYNC_MS = 250,
+      PINCH_MIN_RATIO = 1.8,
+      PINCH_IN_MAX_RATIO = 0.55,
+      PARALLEL_MIN_RATIO = 0.55,
+      PARALLEL_MAX_RATIO = 1.55; // ms and CSS pixels
     const reports = [];
     let mode = "drag",
       order,
       gates,
+      tracks,
       stroke,
+      strokes = [],
+      scaleLabel = null,
       active = null,
       done = false,
       offset = null;
+    function isMulti(m = mode) {
+      return m === "pinch" || m === "pinchin" || m === "twoswipe";
+    }
+    function isPinch(m = mode) {
+      return m === "pinch" || m === "pinchin";
+    }
     function say(s, ok) {
       statusBox.textContent = s;
       statusBox.dataset.ok = ok === undefined ? "" : String(ok);
@@ -218,6 +246,92 @@
     function renderPath() {
       const w = arena.clientWidth,
         h = arena.clientHeight;
+      strokes = [];
+      scaleLabel = null;
+      if (isMulti()) {
+        const spec =
+          mode === "pinch"
+            ? [
+                { s: [0.38, 0.5], e: [0.16, 0.5], ls: "A1", le: "A2" },
+                { s: [0.62, 0.5], e: [0.84, 0.5], ls: "B1", le: "B2" },
+              ]
+            : mode === "pinchin"
+              ? [
+                  { s: [0.16, 0.5], e: [0.38, 0.5], ls: "A1", le: "A2" },
+                  { s: [0.84, 0.5], e: [0.62, 0.5], ls: "B1", le: "B2" },
+                ]
+              : [
+                  { s: [0.35, 0.78], e: [0.35, 0.22], ls: "A1", le: "A2" },
+                  { s: [0.65, 0.78], e: [0.65, 0.22], ls: "B1", le: "B2" },
+                ];
+        tracks = spec.map((t) => ({
+          start: { x: t.s[0] * w, y: t.s[1] * h },
+          end: { x: t.e[0] * w, y: t.e[1] * h },
+          ls: t.ls,
+          le: t.le,
+        }));
+        gates = [tracks[0].start, tracks[1].start, tracks[0].end, tracks[1].end];
+        plot.innerHTML =
+          tracks
+            .map(
+              (t) =>
+                '<line class="lane" stroke-width="' +
+                2 * MULTI_LANE +
+                '" x1="' +
+                t.start.x +
+                '" y1="' +
+                t.start.y +
+                '" x2="' +
+                t.end.x +
+                '" y2="' +
+                t.end.y +
+                '"/>',
+            )
+            .join("") +
+          tracks
+            .map(
+              (t) =>
+                '<circle cx="' +
+                t.start.x +
+                '" cy="' +
+                t.start.y +
+                '" r="' +
+                MULTI_GATE +
+                '"/><text x="' +
+                t.start.x +
+                '" y="' +
+                t.start.y +
+                '">' +
+                t.ls +
+                '</text><circle cx="' +
+                t.end.x +
+                '" cy="' +
+                t.end.y +
+                '" r="' +
+                MULTI_GATE +
+                '"/><text x="' +
+                t.end.x +
+                '" y="' +
+                t.end.y +
+                '">' +
+                t.le +
+                "</text>",
+            )
+            .join("") +
+          (isPinch()
+            ? '<text class="scale-label" x="' +
+              w / 2 +
+              '" y="' +
+              Math.max(20, h * 0.14) +
+              '">1.00×</text>'
+            : "") +
+          '<polyline class="trace"/><polyline class="trace f2"/>';
+        scaleLabel = plot.querySelector(".scale-label");
+        strokes = Array.from(plot.querySelectorAll(".trace"));
+        stroke = strokes[0];
+        return;
+      }
+      tracks = null;
       const route =
         mode === "relay"
           ? [
@@ -267,6 +381,46 @@
       }
       const r = arena.getBoundingClientRect(),
         d = devicePixelRatio;
+      const toScreen = (p) => [
+        Math.round((p.x + r.left + offset.x) * d),
+        Math.round((p.y + r.top + offset.y) * d),
+      ];
+      if (isMulti()) {
+        const a1 = toScreen(tracks[0].start),
+          b1 = toScreen(tracks[1].start),
+          a2 = toScreen(tracks[0].end),
+          b2 = toScreen(tracks[1].end);
+        const lines = [
+          "屏幕 " +
+            Math.round(screen.width * d) +
+            " × " +
+            Math.round(screen.height * d) +
+            " px",
+        ];
+        if (isPinch()) {
+          const cx = Math.round((a1[0] + b1[0]) / 2),
+            cy = Math.round((a1[1] + b1[1]) / 2),
+            s1 = Math.abs(b1[0] - a1[0]),
+            s2 = Math.abs(b2[0] - a2[0]);
+          lines.push("中心 (" + cx + ", " + cy + ")");
+          lines.push("起始间距 " + s1 + "  终点间距 " + s2);
+        } else {
+          const sx = Math.round((a1[0] + b1[0]) / 2),
+            sy = Math.round((a1[1] + b1[1]) / 2),
+            ex = Math.round((a2[0] + b2[0]) / 2),
+            ey = Math.round((a2[1] + b2[1]) / 2),
+            span = Math.abs(b1[0] - a1[0]);
+          lines.push("起点中心 (" + sx + ", " + sy + ")");
+          lines.push("终点中心 (" + ex + ", " + ey + ")");
+          lines.push("双指间距 " + span);
+        }
+        lines.push(
+          "A1 (" + a1[0] + ", " + a1[1] + ")  B1 (" + b1[0] + ", " + b1[1] + ")",
+          "A2 (" + a2[0] + ", " + a2[1] + ")  B2 (" + b2[0] + ", " + b2[1] + ")",
+        );
+        $("targets").textContent = lines.join("\n");
+        return;
+      }
       const points =
         mode !== "drag"
           ? gates.map((p) => [p.x + r.left, p.y + r.top])
@@ -301,15 +455,21 @@
       renderPath();
       list.hidden = m !== "drag";
       plot.toggleAttribute("hidden", m === "drag");
-      $("relay").setAttribute("aria-pressed", m === "relay");
-      $("drag").setAttribute("aria-pressed", m === "drag");
-      $("path").setAttribute("aria-pressed", m === "path");
+      for (const id of ["drag", "path", "relay", "pinch", "pinchin", "twoswipe"]) {
+        $(id).setAttribute("aria-pressed", m === id);
+      }
       $("hint").textContent =
         m === "drag"
           ? "按住 A 至少 650 ms，再拖到 C 上松开。通过后顺序变为 B、C、A。"
           : m === "relay"
             ? "在 1 按住 650 ms，沿通道到 2 后停留 400 ms，再折返经过 3，最后到 4 内松开。"
-            : "从 1 开始，沿浅色通道依次经过 2、3，在 4 内松开。全程保持同一触点。";
+            : m === "pinch"
+              ? "双指同时按住 A1 与 B1，沿通道向外扩张到 A2 与 B2（比例 ≥ 1.8×）后同时松开。"
+              : m === "pinchin"
+                ? "双指同时按住 A1 与 B1，沿通道向内捏合到 A2 与 B2（比例 ≤ 0.55×）后同时松开。"
+                : m === "twoswipe"
+                  ? "双指同时按住 A1 与 B1，保持间距平行上滑至 A2 与 B2 内同时松开。"
+                  : "从 1 开始，沿浅色通道依次经过 2、3，在 4 内松开。全程保持同一触点。";
       say("等待按下");
       updateTargets();
     }
@@ -353,13 +513,17 @@
         thresholds: {
           holdMs: HOLD,
           slopCss: SLOP,
-          gateRadiusCss: GATE,
-          laneRadiusCss: LANE,
+          gateRadiusCss: isMulti() ? MULTI_GATE : GATE,
+          laneRadiusCss: isMulti() ? MULTI_LANE : LANE,
           dwellMs: mode === "relay" ? DWELL : null,
+          syncMs: isMulti() ? SYNC_MS : null,
+          pinchMinRatio: mode === "pinch" ? PINCH_MIN_RATIO : null,
+          pinchMaxRatio: mode === "pinchin" ? PINCH_IN_MAX_RATIO : null,
         },
         dwellMs: a.dwellMs ?? null,
+        scaleRatio: isPinch() ? (a.finalRatio ?? null) : null,
         order: mode === "drag" ? [...order] : null,
-        gatesReached: mode !== "drag" ? a.next : null,
+        gatesReached: !isMulti() && mode !== "drag" ? a.next : null,
         events: a.events,
       });
       active = null;
@@ -368,9 +532,80 @@
       say(
         fail
           ? "失败 · " + fail
-          : "通过 · " + (mode === "drag" ? "顺序 B、C、A" : "依次通过全部路标"),
+          : "通过 · " +
+              (mode === "drag"
+                ? "顺序 B、C、A"
+                : mode === "pinch"
+                  ? "双指放大 " + (a.finalRatio ? a.finalRatio.toFixed(2) + "×" : "")
+                  : mode === "pinchin"
+                    ? "双指缩小 " + (a.finalRatio ? a.finalRatio.toFixed(2) + "×" : "")
+                    : mode === "twoswipe"
+                      ? "双指平行滑动到达终点"
+                      : "依次通过全部路标"),
         !fail,
       );
+    }
+    function assignMultiTrack(p) {
+      let best = -1,
+        bestDist = Infinity;
+      for (let i = 0; i < tracks.length; ++i) {
+        if (active.usedTracks[i]) continue;
+        const d = distance(p, tracks[i].start);
+        if (d < bestDist) {
+          bestDist = d;
+          best = i;
+        }
+      }
+      if (best === -1) return { idx: 0, matched: false };
+      active.usedTracks[best] = true;
+      return { idx: best, matched: bestDist <= MULTI_GATE };
+    }
+    function progressMulti(e) {
+      if (!active || !active.multi) return;
+      const pInfo = active.pointers.get(e.pointerId);
+      if (!pInfo) return;
+      const p = sample(e);
+      pInfo.cur = p;
+      pInfo.ts = e.timeStamp;
+      pInfo.points.push(p.x + "," + p.y);
+      if (strokes[pInfo.trackIdx]) {
+        strokes[pInfo.trackIdx].setAttribute("points", pInfo.points.join(" "));
+      }
+      const track = tracks[pInfo.trackIdx];
+      if (segmentDist(p, track.start, track.end) > MULTI_LANE) {
+        fault("轨迹偏离双指通道");
+      }
+      const dx = track.end.x - track.start.x,
+        dy = track.end.y - track.start.y,
+        lenSq = dx * dx + dy * dy;
+      const frac =
+        lenSq > 0 ? ((p.x - track.start.x) * dx + (p.y - track.start.y) * dy) / lenSq : 0;
+      if (e.type === "pointermove" && frac >= 0.2 && frac <= 0.8) {
+        pInfo.interior = true;
+      }
+      if (distance(p, track.end) <= MULTI_GATE) {
+        pInfo.reachedEnd = true;
+      }
+      const downList = Array.from(active.pointers.values()).filter((x) => !x.up);
+      if (downList.length === 2 && active.startSpan > 0) {
+        const synced = Math.abs(downList[0].ts - downList[1].ts) <= 1;
+        const span = distance(downList[0].cur, downList[1].cur);
+        const ratio = span / active.startSpan;
+        if (synced) {
+          active.finalRatio = Math.round(ratio * 1000) / 1000;
+          if (scaleLabel) scaleLabel.textContent = ratio.toFixed(2) + "×";
+        }
+        if (mode === "twoswipe") {
+          const lateralRatio = Math.abs(downList[0].cur.x - downList[1].cur.x) / active.startSpan;
+          if (
+            lateralRatio < PARALLEL_MIN_RATIO ||
+            lateralRatio > PARALLEL_MAX_RATIO ||
+            (synced && (ratio < PARALLEL_MIN_RATIO || ratio > PARALLEL_MAX_RATIO))
+          ) {
+            fault("双指间距变化过大，未保持平行");
+          }
+        }
+      }
     }
     function inRow(e, row) {
       const b = row.getBoundingClientRect();
@@ -383,6 +618,73 @@
     }
     arena.oncontextmenu = (e) => e.preventDefault();
     arena.onpointerdown = (e) => {
+      if (isMulti()) {
+        offset = { x: e.screenX - e.clientX, y: e.screenY - e.clientY };
+        updateTargets();
+        if (done) return;
+        if (!active) {
+          const r = arena.getBoundingClientRect();
+          active = {
+            multi: true,
+            source: e.pointerType,
+            start: e.timeStamp,
+            wall: new Date().toISOString(),
+            dpr: devicePixelRatio,
+            screenCss: [screen.width, screen.height],
+            offset: { ...offset },
+            rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+            targets: tracks.map((t) => ({ start: { ...t.start }, end: { ...t.end } })),
+            pointers: new Map(),
+            usedTracks: [false, false],
+            firstDownTime: e.timeStamp,
+            firstUpTime: null,
+            startSpan: 0,
+            finalRatio: null,
+            events: [],
+            reason: "",
+          };
+        }
+        if (active.pointers.has(e.pointerId)) return;
+        if (active.pointers.size >= 2) {
+          sample(e);
+          fault("出现第三个触点");
+          return;
+        }
+        if (active.firstUpTime !== null) {
+          sample(e);
+          fault("双指未同时按下");
+          return;
+        }
+        if (active.pointers.size === 1 && e.timeStamp - active.firstDownTime > SYNC_MS) {
+          fault("双指按下时间差过大");
+        }
+        arena.setPointerCapture(e.pointerId);
+        const p = sample(e);
+        const assign = assignMultiTrack(p);
+        if (!assign.matched) fault("起点未落在 A1/B1 内");
+        active.pointers.set(e.pointerId, {
+          id: e.pointerId,
+          trackIdx: assign.idx,
+          origin: p,
+          cur: p,
+          ts: e.timeStamp,
+          points: [p.x + "," + p.y],
+          interior: false,
+          reachedEnd: false,
+          up: false,
+          endPos: null,
+        });
+        if (strokes[assign.idx]) {
+          strokes[assign.idx].setAttribute("points", p.x + "," + p.y);
+        }
+        if (active.pointers.size === 2) {
+          const vals = Array.from(active.pointers.values());
+          active.startSpan = distance(vals[0].origin, vals[1].origin);
+          if (!active.reason) say("双指已按下，沿通道移动至终点");
+        }
+        if (active.reason) say(active.reason, false);
+        return;
+      }
       if (active) {
         if (e.pointerId !== active.id) {
           sample(e);
@@ -429,11 +731,17 @@
       else active.next = 1;
       if (active.reason) say(active.reason, false);
     };
-    // A second finger can land outside the arena while the first is captured.
+    // A second (or third) finger can land outside the arena while active contacts are captured.
     document.addEventListener(
       "pointerdown",
       (e) => {
-        if (active && e.pointerId !== active.id && !arena.contains(e.target)) {
+        if (!active || arena.contains(e.target)) return;
+        if (active.multi) {
+          if (!active.pointers.has(e.pointerId)) {
+            sample(e);
+            fault(active.pointers.size >= 2 ? "出现第三个触点" : "第二个触点落在测试区外");
+          }
+        } else if (e.pointerId !== active.id) {
           sample(e);
           fault("出现第二个触点");
         }
@@ -500,11 +808,63 @@
     }
     arena.onpointermove = (e) => {
       const samples = e.getCoalescedEvents?.() || [];
+      if (active?.multi) {
+        for (const s of samples) progressMulti(s);
+        progressMulti(e);
+        return;
+      }
       for (const s of samples) progress(s);
       progress(e);
     };
     arena.onpointerup = (e) => {
-      if (!active || e.pointerId !== active.id) return;
+      if (!active) return;
+      if (active.multi) {
+        const pInfo = active.pointers.get(e.pointerId);
+        if (!pInfo || pInfo.up) return;
+        progressMulti(e);
+        pInfo.up = true;
+        pInfo.endPos = local(e);
+        const track = tracks[pInfo.trackIdx];
+        if (active.firstUpTime === null) {
+          active.firstUpTime = e.timeStamp;
+          if (!pInfo.reachedEnd || distance(pInfo.endPos, track.end) > MULTI_GATE) {
+            fault("有手指提前抬起");
+          }
+        } else {
+          if (e.timeStamp - active.firstUpTime > SYNC_MS) {
+            fault("双指抬起时间差过大");
+          }
+          if (!pInfo.reachedEnd || distance(pInfo.endPos, track.end) > MULTI_GATE) {
+            fault("未全部到达终点并在终点内松开");
+          }
+        }
+        const vals = Array.from(active.pointers.values());
+        if (!vals.every((x) => x.up)) return;
+        if (vals.length < 2) {
+          fault("需要双指同时操作");
+        } else {
+          if (!vals.every((x) => x.interior)) fault("缺少中间移动采样");
+          if (
+            !vals.every(
+              (x) => x.reachedEnd && distance(x.endPos, tracks[x.trackIdx].end) <= MULTI_GATE,
+            )
+          ) {
+            fault("未全部到达终点并在终点内松开");
+          }
+          if (isPinch()) {
+            const endSpan = distance(vals[0].endPos, vals[1].endPos);
+            const ratio = active.startSpan > 0 ? endSpan / active.startSpan : 0;
+            active.finalRatio = Math.round(ratio * 1000) / 1000;
+            if (scaleLabel) scaleLabel.textContent = ratio.toFixed(2) + "×";
+            if (mode === "pinch" && ratio < PINCH_MIN_RATIO) fault("缩放比例不足 1.8×");
+            if (mode === "pinchin" && (ratio <= 0 || ratio > PINCH_IN_MAX_RATIO))
+              fault("缩小比例未达 ≤ 0.55×");
+          }
+        }
+        finish();
+        return;
+      }
+      if (e.pointerId !== active.id) return;
       progress(e);
       if (mode === "drag") {
         if (
@@ -519,13 +879,27 @@
       finish();
     };
     arena.onpointercancel = (e) => {
-      if (active && e.pointerId === active.id) {
+      if (!active) return;
+      if (active.multi) {
+        if (active.pointers.has(e.pointerId)) {
+          sample(e);
+          finish("触点被系统取消");
+        }
+        return;
+      }
+      if (e.pointerId === active.id) {
         sample(e);
         finish("触点被系统取消");
       }
     };
     arena.onlostpointercapture = (e) => {
-      if (active && e.pointerId === active.id) finish("失去触点捕获");
+      if (!active) return;
+      if (active.multi) {
+        const pInfo = active.pointers.get(e.pointerId);
+        if (pInfo && !pInfo.up) finish("失去触点捕获");
+        return;
+      }
+      if (e.pointerId === active.id) finish("失去触点捕获");
     };
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && active) finish("页面离开前台");
@@ -533,6 +907,9 @@
     $("relay").onclick = () => prepare("relay");
     $("drag").onclick = () => prepare("drag");
     $("path").onclick = () => prepare("path");
+    $("pinch").onclick = () => prepare("pinch");
+    $("pinchin").onclick = () => prepare("pinchin");
+    $("twoswipe").onclick = () => prepare("twoswipe");
     $("reset").onclick = () => prepare(mode);
     $("download").onclick = () => {
       const url = URL.createObjectURL(

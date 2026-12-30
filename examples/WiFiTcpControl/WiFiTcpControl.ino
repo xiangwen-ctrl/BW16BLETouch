@@ -156,7 +156,7 @@ void startMdns() {
     char txtBuf[128];
     memset(txtBuf, 0, sizeof(txtBuf));
     TXTRecordCreate(&txt, sizeof(txtBuf), txtBuf);
-    TXTRecordSetValue(&txt, "ver", 5, "0.6.0");
+    TXTRecordSetValue(&txt, "ver", 5, "1.0.0");
     TXTRecordSetValue(&txt, "proto", 3, "tcp");
 
     char domain[] = "local";
@@ -267,9 +267,10 @@ void executeTcpCommand(char* line) {
     uint16_t args[7];
     unsigned count = 0;
     const char* trailing = NULL;
+    const bool acceptsEasing6 = !strcmp(cmd, "swipe") || !strcmp(cmd, "pinch") || !strcmp(cmd, "pinchpx");
+    const bool acceptsEasing7 = !strcmp(cmd, "drag") || !strcmp(cmd, "twoswipe") || !strcmp(cmd, "twoswipepx");
     for (char* tok = strtok(NULL, " \t"); tok; tok = strtok(NULL, " \t")) {
-        if ((!strcmp(cmd, "swipe") && count == 6 && !trailing) ||
-            (!strcmp(cmd, "drag") && count == 7 && !trailing)) {
+        if (((acceptsEasing6 && count == 6) || (acceptsEasing7 && count == 7)) && !trailing) {
             trailing = tok;
             continue;
         }
@@ -318,6 +319,8 @@ void executeTcpCommand(char* line) {
         ok = touch.moveTo(args[0], args[1]);
     } else if (!strcmp(cmd, "release") && !count) {
         ok = touch.release();
+    } else if (!strcmp(cmd, "releaseall") && !count) {
+        ok = touch.releaseAll();
     } else if (!strcmp(cmd, "pixel") && (count == 2 || count == 3)) {
         ok = touch.startTapPixel(args[0], args[1], count == 3 ? args[2] : 60);
     } else if (!strcmp(cmd, "tap") && (count == 2 || count == 3)) {
@@ -342,10 +345,32 @@ void executeTcpCommand(char* line) {
         }
         ok = touch.startLongPressDrag(args[0], args[1], args[2], args[3], args[4], args[5],
                                       args[6], BW16BLETouch::Units::Hid, easing);
+    } else if ((!strcmp(cmd, "pinch") || !strcmp(cmd, "pinchpx")) && count == 6) {
+        BW16BLETouch::Easing easing = BW16BLETouch::Easing::Linear;
+        if (!parseEasing(trailing, easing)) {
+            sendTcpLine(clientFd, "ERR invalid easing\n");
+            return;
+        }
+        const BW16BLETouch::Units units = !strcmp(cmd, "pinchpx")
+                                              ? BW16BLETouch::Units::Pixels
+                                              : BW16BLETouch::Units::Hid;
+        ok = touch.startPinch(args[0], args[1], args[2], args[3], args[4], args[5], units, easing);
+    } else if ((!strcmp(cmd, "twoswipe") || !strcmp(cmd, "twoswipepx")) && count == 7) {
+        BW16BLETouch::Easing easing = BW16BLETouch::Easing::Linear;
+        if (!parseEasing(trailing, easing)) {
+            sendTcpLine(clientFd, "ERR invalid easing\n");
+            return;
+        }
+        const BW16BLETouch::Units units = !strcmp(cmd, "twoswipepx")
+                                              ? BW16BLETouch::Units::Pixels
+                                              : BW16BLETouch::Units::Hid;
+        ok = touch.startTwoFingerSwipe(args[0], args[1], args[2], args[3], args[4],
+                                       args[5], args[6], units, easing);
     } else {
         sendTcpLine(clientFd,
                     "ERR commands: ping|status|info|cancel|clearbonds|interval|size|rotation|"
-                    "press|move|release|tap|pixel|doubletap|longpress|swipe|drag\n");
+                    "press|move|release|releaseall|tap|pixel|doubletap|longpress|swipe|drag|"
+                    "pinch|pinchpx|twoswipe|twoswipepx\n");
         return;
     }
     sendTcpLine(clientFd, ok ? "OK\n" : "ERR check connection, bounds or state\n");
@@ -390,7 +415,7 @@ void handleUdpDiscovery() {
     IPAddress ip = WiFi.localIP();
     char reply[192];
     int len = snprintf(reply, sizeof(reply),
-                       "BW16TOUCH v=0.6.0 proto=tcp port=%u service=%s host=%s.local ip=%u.%u.%u.%u "
+                       "BW16TOUCH v=1.0.0 proto=tcp port=%u service=%s host=%s.local ip=%u.%u.%u.%u "
                        "ble_ready=%d interval_ms=%.2f busy=%d\n",
                        unsigned(kTcpPort), instanceName, mdnsHost,
                        unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]),
