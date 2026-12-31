@@ -32,7 +32,7 @@ void assertSingleContact(size_t expectedCount) {
     assert(reports.size() == expectedCount);
     for (size_t i = 0; i < reports.size(); ++i) {
         assert(reports[i][0] == (i + 1 < reports.size() ? 1 : 0));
-        assert(reports[i][1] == 0 && reports[i][6] == 1);
+        assert(reports[i][1] == 0 && reports[i][6] == 0 && reports[i][12] == 1);
     }
 }
 

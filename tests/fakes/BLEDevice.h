@@ -14,6 +14,8 @@ void delay(unsigned long ms);
 #define MAX_NUM_CHARS 15
 #define GAP_BD_ADDR_LEN 6
 #define GATT_CLIENT_CHAR_CONFIG_NOTIFY 0x0001
+#define GATT_CHAR_PROP_READ 0x02
+#define GATT_PERM_READ_ENCRYPTED_REQ 0x0004
 
 const int GAP_GATT_APPEARANCE_HUMAN_INTERFACE_DEVICE = 0x03C0;
 const uint8_t GAP_ADTYPE_FLAGS_LIMITED = 0x01;
@@ -75,14 +77,29 @@ struct BLECharacteristic {
     uint8_t reportId;
     uint8_t reportType;
     void (*cccdCb)(BLECharacteristic*, uint8_t, uint16_t);
+    uint8_t properties = 0;
+    uint32_t permissions = 0;
+    uint16_t bufLen = 20;
+    uint8_t data8 = 0;
 
     BLECharacteristic(BLEUUID u = BLEUUID(), uint8_t id = 0, uint8_t type = 0,
                       void (*cb)(BLECharacteristic*, uint8_t, uint16_t) = nullptr)
         : uuid(u), reportId(id), reportType(type), cccdCb(cb) {}
+    explicit BLECharacteristic(const char* u)
+        : uuid(u), reportId(0), reportType(0), cccdCb(nullptr) {}
 
     BLEUUID getUUID() const { return uuid; }
     uint8_t getReportRefID() const { return reportId; }
     uint8_t getReportRefType() const { return reportType; }
+    void setProperties(uint8_t p) { properties = p; }
+    void setPermissions(uint32_t p) { permissions = p; }
+    void setBufferLen(uint16_t len) { bufLen = len; }
+    bool writeData8(uint8_t v) { data8 = v; return true; }
+    uint8_t readData8() const { return data8; }
+    void setReportRefDescriptor(uint8_t id, uint8_t type) {
+        reportId = id;
+        reportType = type;
+    }
     void setCCCDCallback(void (*cb)(BLECharacteristic*, uint8_t, uint16_t)) { cccdCb = cb; }
     void simulateCccd(uint8_t connId, uint16_t bits) {
         if (cccdCb) cccdCb(this, connId, bits);

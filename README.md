@@ -1,8 +1,17 @@
 # BW16BLETouch
 
-English · [简体中文](README_zh.md)
+English · [简体中文](README_zh.md) · [Changelog](CHANGELOG.md)
 
-Use an Ai-Thinker BW16 (RTL8720DN / AmebaD) as a single-finger Bluetooth LE HID touchscreen for Android. Send taps, double taps, holds, and drags from an Arduino sketch using either absolute HID coordinates or pixels from a full-screen screenshot.
+Use an Ai-Thinker BW16 (RTL8720DN / AmebaD) as a **single- and two-finger Bluetooth LE HID touchscreen** for Android. Send blocking or non-blocking taps, double taps, holds, drags, timed waypoint paths, pinch-to-zoom, and two-finger parallel swipes from an Arduino sketch using either absolute HID coordinates or pixels from a full-screen screenshot.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Arduino Sketch<br/>BasicTouch / MultiTouch<br/>Serial / HTTP / TCP"] --> B["BW16BLETouch API<br/>Coord & Rotation Map<br/>Zero-Heap Easing Engine"]
+    B --> C["AmebaD BLE HOGP<br/>13B 2-Finger Input (ID 1)<br/>Feature MaxContacts=2 (ID 2)"]
+    C -->|"BLE 5.0 LE SC<br/>7.5–15 ms interval"| D["Android Host<br/>Linux hid-multitouch<br/>ABS_MT_SLOT 0..1"]
+```
 
 ## Tap the screen from your sketch
 
@@ -29,8 +38,8 @@ void loop() {
 ```
 
 1. Install the Realtek **AmebaD 3.1.7** (or **3.2.0**) board package and select **Ai-Thinker BW16 (RTL8720DN)**. The package provides AmebaBLE and WiFi. See the [Realtek setup guide](https://ameba-doc-arduino-sdk.readthedocs-hosted.com/en/latest/ameba_d/bw16-typeb/Getting_Started/Getting%20Started%20with%20BW16.html).
-2. Download `BW16BLETouch-0.6.0.zip` from the [release page](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v0.6.0). In Arduino IDE choose **Sketch → Include Library → Add .ZIP Library**. For manual installation, put the repository under the sketchbook's `libraries/BW16BLETouch` directory with `library.properties` directly inside.
-3. Upload the sketch and reset the board. Pair **BW16 Touch** in Android's Bluetooth settings. Open a drawing or touch-test app.
+2. Download `BW16BLETouch-1.0.0.zip` from the [release page](https://github.com/xiangwen-ctrl/BW16BLETouch/releases/tag/v1.0.0) (or install via Arduino Library Manager once listed). In Arduino IDE choose **Sketch → Include Library → Add .ZIP Library**. For manual installation, put the repository under the sketchbook's `libraries/BW16BLETouch` directory with `library.properties` directly inside.
+3. Upload the sketch and reset the board. Pair **BW16 Touch** in Android's Bluetooth settings (if upgrading from v0.x, **forget and re-pair once** so Android refreshes the new 2-finger HID Report Map). Open a drawing or touch-test app.
 4. Set Serial Monitor to **115200** and send `t` to tap the center. Call the same method from a button or timer in your own sketch.
 
 ### Work in screenshot pixels
@@ -85,6 +94,30 @@ if (shouldStop && touch.isBusy()) {
 
 `startSwipePath()` copies up to `BW16BLETouch::maxAsyncPathPoints` (`16`) mapped waypoints into a static internal buffer (zero heap allocation), so the caller's array does not need to outlive the call. Blocking `swipePath()` continues to support arbitrary waypoint counts.
 
+### Two-finger multi-touch (pinch & two-finger swipe)
+
+```cpp
+// Zoom in (spread) and zoom out (pinch) around (540, 1200) on a 1080 x 2400 screen:
+touch.pinchPixel(540, 1200, 220, 760, 500, 25, BW16BLETouch::Easing::EaseInOut);
+touch.pinchPixel(540, 1200, 760, 220, 500, 25, BW16BLETouch::Easing::EaseInOut);
+
+// Two-finger parallel swipe upward with 240 px finger separation:
+touch.twoFingerSwipePixel(540, 1650, 540, 750, 240, 500, 25, BW16BLETouch::Easing::EaseInOut);
+
+// Non-blocking equivalents (driven by touch.update(), cancellable via touch.cancel()):
+touch.startPinchPixel(540, 1200, 220, 760, 500, 25, BW16BLETouch::Easing::EaseInOut);
+touch.startTwoFingerSwipePixel(540, 1650, 540, 750, 240, 500, 25);
+
+// Low-level per-finger contact primitives (fingerId 0 or 1) for custom trajectories:
+touch.pressFingerPixel(0, 420, 1200);
+touch.pressFingerPixel(1, 660, 1200);
+touch.moveFingerPixel(0, 320, 1100);
+touch.moveFingerPixel(1, 760, 1300);
+touch.releaseAll(); // Lifts both fingers simultaneously in one HID frame.
+```
+
+`pinch()` places two fingers horizontally symmetric around `(centerX, centerY)`: `startSpan < endSpan` spreads (zoom in), `startSpan > endSpan` contracts (zoom out). `twoFingerSwipe()` places two fingers separated by `fingerSpan` perpendicular to the swipe direction (horizontal spacing for vertical swipes, vertical spacing for horizontal swipes, perpendicular for diagonals). All four start/end coordinates are validated against bounds and rotation before pressing, and `cancel()` / `end()` / `clearBonds()` release both fingers simultaneously.
+
 ## API reference
 
 All instances share the board's BLE peripheral, HID service and contact state. Make calls sequentially from one task. Blocking gesture methods (`tap`, `doubleTap`, `longPress`, `swipe`, `longPressDrag`, `swipePath`) block until completion or disconnect; non-blocking `start*` methods share the same state machine and are driven by `update()`.
@@ -103,19 +136,22 @@ All instances share the board's BLE peripheral, HID service and contact state. M
 | `end()` | Releases an active contact if possible, clears any active async gesture, disconnects and shuts down BLE. Resolution and rotation persist in RAM. |
 | `setScreenResolution(w,h)` | Sets the current screenshot width and height, each from 1 to 32768. Required for pixel methods after a board reset. |
 | `setRotation(degrees)` | Accepts 0 (default), 90, 180 or 270. Both mapping setters reject changes during an active press or async gesture. |
-| `press(x,y)`, `moveTo(x,y)`, `release()` | Starts a contact, moves it, then lifts at its last reported position. A move or release requires an active contact; rejected while `isBusy()` is true. |
+| `press(x,y)`, `moveTo(x,y)`, `release()` | Starts, moves, and lifts finger 0 at its last reported position. Rejected while `isBusy()` is true. |
+| `pressFinger(id,x,y)`, `moveFinger(id,x,y)`, `releaseFinger(id)`, `releaseAll()` | Low-level per-finger control for `id` in `0..maxContacts-1` (`0` or `1`). Active contacts are packed densely into parallel HID frames; `releaseAll()` lifts all active fingers simultaneously. |
 | `tap(x,y,holdMs=60)` | Press, hold for the specified time, then release. |
 | `doubleTap(x,y,intervalMs=120)` | Two 60 ms taps. The interval runs from the first release to the second press. |
 | `longPress(x,y,holdMs=800)` | Holds for the requested duration. Android and the target app determine the long-press threshold. |
 | `longPressDrag(x1,y1,x2,y2,holdMs=800,durationMs=400,steps=20,units=Hid,easing=Linear)` | Holds at the start, moves continuously with the selected `Easing` curve, then releases. |
 | `swipePath(points,count,stepsPerSegment=20,units=Hid,easing=Linear)` | Validates and follows all waypoints with per-point travel and holds; one press and one release. |
 | `swipe(x1,y1,x2,y2,durationMs=400,steps=20,units=Hid,easing=Linear)` | Validates both endpoints, presses, moves with `Easing` (`Linear`, `EaseInOut`, `EaseIn`, `EaseOut`) and releases. Requires 1 ≤ steps ≤ durationMs. Start with 15–30 ms per step. |
-| `startTap`, `startDoubleTap`, `startLongPress`, `startSwipe`, `startLongPressDrag`, `startSwipePath` | Non-blocking counterparts of the timed gestures (plus `*Pixel` shortcuts). Validate parameters, send the initial press, and return immediately. Drive to completion with `update()`. |
+| `pinch(cx,cy,startSpan,endSpan,durationMs=400,steps=20,units=Hid,easing=Linear)` | Validates all four finger endpoints, presses both fingers simultaneously, interpolates horizontally around `(cx, cy)` with `Easing`, and lifts both simultaneously. |
+| `twoFingerSwipe(x1,y1,x2,y2,fingerSpan,durationMs=400,steps=20,units=Hid,easing=Linear)` | Validates all four finger endpoints spaced `fingerSpan` apart perpendicular to motion, moves both fingers in parallel with `Easing`, and lifts both simultaneously. |
+| `startTap`, `startDoubleTap`, `startLongPress`, `startSwipe`, `startLongPressDrag`, `startSwipePath`, `startPinch`, `startTwoFingerSwipe` | Non-blocking counterparts of all timed single- and two-finger gestures (plus `*Pixel` shortcuts). Validate parameters, send the initial press, and return immediately. Drive to completion with `update()`. |
 | `update()` | Advances any active non-blocking gesture and BLE link housekeeping. Returns `true` while a gesture remains in progress, `false` when idle or finished. |
-| `cancel()` | Cancels an active non-blocking gesture, immediately lifting any active contact at its last reported coordinate. Returns `true` if a gesture was cancelled, `false` when idle. |
+| `cancel()` | Cancels an active non-blocking gesture, immediately lifting any active contact(s) (both fingers for two-finger gestures) at their last reported positions. Returns `true` if a gesture was cancelled, `false` when idle. |
 | `isBusy()` | Returns `true` while a non-blocking gesture is in progress on the active BLE link. |
 
-Coordinates default to `BW16BLETouch::Units::Hid`, and movement curves default to `BW16BLETouch::Easing::Linear`. Each method taking coordinates also accepts `Units::Pixels` (use `using Units = BW16BLETouch::Units; using Easing = BW16BLETouch::Easing;`). The equivalent pixel shortcuts are `pressPixel`, `moveToPixel`, `tapPixel`, `doubleTapPixel`, `longPressPixel`, `swipePixel`, `longPressDragPixel`, `swipePathPixel`, and `startTapPixel`, `startDoubleTapPixel`, `startLongPressPixel`, `startSwipePixel`, `startLongPressDragPixel`, `startSwipePathPixel`. They use the same timing and easing defaults; `release()`, `update()`, `cancel()`, and `isBusy()` work with either coordinate system.
+Coordinates default to `BW16BLETouch::Units::Hid`, and movement curves default to `BW16BLETouch::Easing::Linear`. Each method taking coordinates also accepts `Units::Pixels` (use `using Units = BW16BLETouch::Units; using Easing = BW16BLETouch::Easing;`). The equivalent pixel shortcuts are `pressPixel`, `moveToPixel`, `pressFingerPixel`, `moveFingerPixel`, `tapPixel`, `doubleTapPixel`, `longPressPixel`, `swipePixel`, `longPressDragPixel`, `swipePathPixel`, `pinchPixel`, `twoFingerSwipePixel`, and `startTapPixel`, `startDoubleTapPixel`, `startLongPressPixel`, `startSwipePixel`, `startLongPressDragPixel`, `startSwipePathPixel`, `startPinchPixel`, `startTwoFingerSwipePixel`. They use the same timing and easing defaults; `release()`, `releaseFinger()`, `releaseAll()`, `update()`, `cancel()`, and `isBusy()` work with either coordinate system.
 
 Times and step counts are unsigned 16-bit integers. A successful gesture call means the reports were submitted to the local BLE stack. AmebaBLE provides no Android delivery acknowledgement. Invalid coordinates, missing pixel dimensions, incompatible contact state and detected disconnects return false. After an invalid move, call `release()` to lift at the last valid position.
 
@@ -140,9 +176,10 @@ Open **File → Examples → BW16BLETouch** in Arduino IDE.
 
 - [BasicTouch](examples/BasicTouch/BasicTouch.ino) waits two seconds after detecting a connection, then demonstrates a tap, a long press and a swipe once per connection.
 - [AdvancedGestures](examples/AdvancedGestures/AdvancedGestures.ino) demonstrates a hold-then-drag, a polyline, and a path with an initial hold and an intermediate pause. Edit the generic screenshot dimensions and points for your target. Send `d`, `p` or `h` over Serial Monitor.
-- [SerialCommand](examples/SerialCommand/SerialCommand.ino) accepts one command per line at 115200 baud and drives gestures non-blockingly via `touch.update()`. Try `status`, `info`, `size 1080 2400`, then `pixel 540 1200`. Other commands are `cancel`, `clearbonds`, `interval MIN MAX`, `rotation DEG`, `tap X Y`, `longpress X Y MS` and `swipe X1 Y1 X2 Y2 MS STEPS [linear|easeinout|easein|easeout]`. Only `pixel` takes pixel coordinates.
-- [WiFiHttpControl](examples/WiFiHttpControl/WiFiHttpControl.ino) stores Wi-Fi credentials in `FlashMemory` (no hardcoded SSID/password; compatible with AmebaD 3.1.7 and 3.2.0 and isolated from BLE bond storage). On first boot it starts SoftAP `BW16-Touch-Setup` (`http://192.168.1.1`) for web provisioning; Serial commands (`wifi <ssid> [password]`, `wifi status`, `wifi clear`, `clearbonds`) are always available. In station mode it automatically reconnects on Wi-Fi drop, advertises `_http._tcp` / `_bw16touch._tcp` over mDNS (`Ameba_XXXXXX.local`, instance `bw16-touch-XXXX`), answers UDP LAN discovery (`BW16TOUCH_DISCOVER` on port `4210`), and executes gestures non-blockingly with `POST /cancel` and `GET /status`.
-- [WiFiTcpControl](examples/WiFiTcpControl/WiFiTcpControl.ino) provides a low-latency persistent TCP line protocol on port `4211` (`TCP_NODELAY`) sharing the same `FlashMemory` Wi-Fi configuration, auto-reconnect, mDNS (`_bw16touch._tcp`), and UDP discovery (`4210`). Supports `ping`, `status`, `info`, `cancel`, `clearbonds`, `interval`, `size`, `rotation`, raw `press`/`move`/`release`, and non-blocking `tap`/`pixel`/`doubletap`/`longpress`/`swipe`/`drag` with easing.
+- [MultiTouch](examples/MultiTouch/MultiTouch.ino) demonstrates non-blocking two-finger zoom-in (`i`), zoom-out (`o`), two-finger parallel swipe up/down (`u` / `d`), manual per-finger control (`m`), and mid-flight cancellation (`c`) over Serial Monitor.
+- [SerialCommand](examples/SerialCommand/SerialCommand.ino) accepts one command per line at 115200 baud and drives gestures non-blockingly via `touch.update()`. Try `status`, `info`, `size 1080 2400`, then `pixel 540 1200`, `pinchpx 540 1200 220 760 500 25 easeinout`, or `twoswipepx 540 1650 540 750 240 500 25 easeinout`. Other commands are `cancel`, `clearbonds`, `interval MIN MAX`, `rotation DEG`, `tap X Y`, `longpress X Y MS`, `swipe X1 Y1 X2 Y2 MS STEPS [easing]`, `pinch`, and `twoswipe`.
+- [WiFiHttpControl](examples/WiFiHttpControl/WiFiHttpControl.ino) stores Wi-Fi credentials in `FlashMemory` (no hardcoded SSID/password; compatible with AmebaD 3.1.7 and 3.2.0 and isolated from BLE bond storage). On first boot it starts SoftAP `BW16-Touch-Setup` (`http://192.168.1.1`) for web provisioning; Serial commands (`wifi <ssid> [password]`, `wifi status`, `wifi clear`, `clearbonds`) are always available. In station mode it automatically reconnects on Wi-Fi drop, advertises `_http._tcp` / `_bw16touch._tcp` over mDNS (`Ameba_XXXXXX.local`, instance `bw16-touch-XXXX`), answers UDP LAN discovery (`BW16TOUCH_DISCOVER` on port `4210`), and executes single- and two-finger gestures non-blockingly with `POST /cancel` and `GET /status`.
+- [WiFiTcpControl](examples/WiFiTcpControl/WiFiTcpControl.ino) provides a low-latency persistent TCP line protocol on port `4211` (`TCP_NODELAY`) sharing the same `FlashMemory` Wi-Fi configuration, auto-reconnect, mDNS (`_bw16touch._tcp`), and UDP discovery (`4210`). Supports `ping`, `status`, `info`, `cancel`, `clearbonds`, `interval`, `size`, `rotation`, raw `press`/`move`/`release`/`releaseall`, and non-blocking `tap`/`pixel`/`doubletap`/`longpress`/`swipe`/`drag`/`pinch`/`pinchpx`/`twoswipe`/`twoswipepx` with easing.
 
 ### Local HTTP interface
 
@@ -153,12 +190,16 @@ Open **File → Examples → BW16BLETouch** in Arduino IDE.
 | Tap | `/tap/X/Y` | `/px/W/H/tap/X/Y` |
 | Long press | `/longpress/X/Y/MS` | `/px/W/H/longpress/X/Y/MS` |
 | Swipe | `/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` | `/px/W/H/swipe/X1/Y1/X2/Y2/MS/STEPS[/{easing}]` |
+| Pinch | `/pinch/CX/CY/S1/S2/MS/STEPS[/{easing}]` | `/px/W/H/pinch/CX/CY/S1/S2/MS/STEPS[/{easing}]` |
+| Two-finger swipe | `/twoswipe/X1/Y1/X2/Y2/SPAN/MS/STEPS[/{easing}]` | `/px/W/H/twoswipe/X1/Y1/X2/Y2/SPAN/MS/STEPS[/{easing}]` |
 | Cancel | `/cancel` | `/cancel` |
 
 ```sh
 curl -X POST http://192.168.1.50/px/1080/2400/tap/540/1200
 curl -X POST http://192.168.1.50/px/1080/2400/longpress/270/840/800
 curl -X POST http://192.168.1.50/px/1080/2400/swipe/180/1600/900/1600/600/30/easeinout
+curl -X POST http://192.168.1.50/px/1080/2400/pinch/540/1200/220/760/500/25/easeinout
+curl -X POST http://192.168.1.50/px/1080/2400/twoswipe/540/1650/540/750/240/500/25/easeinout
 curl -X POST http://192.168.1.50/cancel
 ```
 
@@ -166,7 +207,7 @@ Each pixel request supplies its own W and H. MS is 1–65535. Optional `{easing}
 
 ## Gesture acceptance page
 
-Open [tools/gesture-lab/index.html](tools/gesture-lab/index.html) in the Android browser, or serve it on your LAN. The [tool instructions](tools/gesture-lab/README.md) cover screen coordinate calibration, pass/fail thresholds and automated browser checks. The page checks long-press reordering, a continuous polyline, and a hold followed by a path with a stop and reversal. Exported JSON includes pointer IDs, event timestamps, screen coordinates and verdicts.
+Open [tools/gesture-lab/index.html](tools/gesture-lab/index.html) in the Android browser, or serve it on your LAN. The [tool instructions](tools/gesture-lab/README.md) cover screen coordinate calibration, pass/fail thresholds and automated Chrome CDP checks (**228 cases** across three viewports, including exact `249/250/251 ms` two-finger sync boundaries). The page checks six tasks: long-press reordering, a continuous polyline, a hold/pause/reversal route, two-finger zoom in (`≥ 1.8×`), two-finger zoom out (`≤ 0.55×`), and two-finger parallel swipe. Exported JSON includes per-pointer IDs, event timestamps, screen coordinates, scale ratios and verdicts.
 
 ## Troubleshooting
 
@@ -180,7 +221,7 @@ Open [tools/gesture-lab/index.html](tools/gesture-lab/index.html) in the Android
 | Board and core | Android host | Hardware checks |
 | --- | --- | --- |
 | Ai-Thinker BW16-Kit, AmebaD 3.1.7 | Xiaomi Pad 6 Pro, 1800 × 2880 portrait | Pixel taps, holds and swipes over serial; all three gestures from a browser and direct HTTP requests on a 5 GHz LAN; `longPressDragPixel()` and `swipePathPixel()` acceptance routes. |
-| Ai-Thinker BW16-Kit, AmebaD 3.2.0-build20260109 | Xiaomi Pad 6 Pro (Android 15), 1800 × 2880 portrait | LE Secure Connections (`GAP_SEC_LEVEL_SC_UNAUTHEN`), `isReady()` CCCD detection, automatic 15.00 ms / manual 11.25 ms connection interval negotiation, `bondCount()` / `clearBonds()`, 10/10 rapid `end()` → `begin()` lifecycle cycles, 10/10 automatic reconnection on cold reboot and `end()` → `begin()`, all 4 easing curves (`Linear`, `EaseInOut`, `EaseIn`, `EaseOut`) and mid-swipe `cancel()` verified via Android `getevent`, and `FlashMemory` Wi-Fi provisioning + SoftAP/STA reboot coexistence with intact BLE bonds. |
+| Ai-Thinker BW16-Kit, AmebaD 3.2.0-build20260109 | Xiaomi Pad 6 Pro (Android 15), 1800 × 2880 portrait | LE Secure Connections (`GAP_SEC_LEVEL_SC_UNAUTHEN`), `isReady()` CCCD detection, automatic 15.00 ms / manual 11.25 ms connection interval negotiation, `bondCount()` / `clearBonds()`, 10/10 rapid `end()` → `begin()` lifecycle cycles, 10/10 automatic reconnection on cold reboot and `end()` → `begin()`, all 4 easing curves and mid-swipe `cancel()`, `FlashMemory` Wi-Fi provisioning + SoftAP/STA reboot coexistence, and **v1.0.0 two-finger multi-touch** (`hid-multitouch` `ABS_MT_SLOT 0..1`, `pinch`, `twoFingerSwipe`, mid-pinch dual-slot `cancel()`, and `tools/gesture-lab/` browser acceptance). |
 
 Across the six network gesture tests the largest per-axis endpoint difference reported by the tablet was 0.5 screen pixels. Calibrate each new display independently. The packaged longPressDragPixel() and swipePathPixel() APIs also passed long-press reordering, a four-point polyline, and a hold/reversal/pause route on the same host. The first movement in the drag was recorded at 903 ms with an 850 ms configured initial hold. The combined route recorded 686 ms inside gate 2 with a 600 ms configured hold; this includes movement inside the gate radius. Each gesture used one pointer ID from press through release.
 
@@ -200,13 +241,24 @@ In contrast, v0.4.0 (AmebaD 3.1.7, `GAP_ADTYPE_FLAGS_LIMITED`, 200–300 ms adve
 
 **Non-blocking easing, cancellation & LAN HTTP/TCP (v0.6.0).** On the Xiaomi Pad 6 Pro (Android 15) with `SerialCommand` running `touch.update()` at 1 ms cadence (`15.00 ms` BLE interval), Android `getevent` verified all four curves (`linear`, `easeinout`, `easein`, `easeout`) over a `4000 → 28000` (`600 ms`, 30 steps) swipe with monotonic X progression, exact endpoints (`4000` and `28000`), and exact midpoint `16000` at 300 ms on `easeinout` (caching bonded CCCD lookups per connection epoch eliminated a ~33% FreeRTOS SysTick slowdown caused by repeated FTL flash reads during 1 kHz `update()` polling). Cancelling a `3000 ms` swipe mid-flight immediately delivered `BTN_TOUCH UP` at the current position (`X = 9696`) with `isBusy() == false`, followed by a clean `tap`. In `WiFiHttpControl`, SoftAP (`BW16-Touch-Setup`, `http://192.168.1.1`) web provisioning saved credentials to `FlashMemory`, rebooted cleanly into station mode with intact BLE bonds (`bonds = 1`, `ble_ready = 1`, `15.00 ms`), answered UDP `4210` discovery and mDNS (`_bw16touch._tcp` + `Ameba_XXXXXX.local`), and passed `GET /status` (`29.3 ms`), non-blocking `POST /px/.../swipe/.../easeinout` (`41.4 ms`), concurrent `409 Touch busy`, mid-swipe `POST /cancel` (`22.5 ms`, Android `BTN_TOUCH UP`), and `?sync=1` (`83.3 ms`). Flashing `WiFiTcpControl` reused the saved `FlashMemory` credentials directly, advertised `proto=tcp` over UDP/mDNS, achieved **4.77 ms min / 7.25 ms median / 10.04 ms p95** persistent TCP `ping` RTT (50 samples), delivered raw `press`/`move`/`release` streaming, and supported mid-swipe `info`/`ping`/`cancel` (`8.6–10.9 ms`) plus clean client replacement.
 
+**Two-finger multi-touch (v1.0.0).** After forgetting the v0.x pairing and re-pairing once on Xiaomi Pad 6 Pro (Android 15) with AmebaD `3.2.0-build20260109` (`15.00 ms` settled interval), Linux `hid-multitouch` bound `BW16 Touch` with `ABS_MT_SLOT` `0..1`, `ABS_MT_POSITION_X/Y` `0..32767`, and `ABS_MT_TRACKING_ID` `0..65535`. Over `SerialCommand` + Android `getevent`, single-finger `tap` remained backward compatible (`max_concurrent = 1`), `pinch` zoom-out (`5000 → 17000`, `600 ms`, 30 steps, `easeinout`) delivered all 31/31 frames per slot (`13500 → 7500` and `18500 → 24500`, `max_concurrent = 2`) with simultaneous lift on both slots, `pinch` zoom-in (`18000 → 4000`) and vertical `twoFingerSwipe` (`24000 → 8000`, span `6000`) delivered exact endpoints on both slots, and mid-pinch `cancel` on a `3000 ms` pinch immediately sent `ABS_MT_TRACKING_ID ffffffff` on both slots (`X = 11840` / `20160`) + `BTN_TOUCH UP` with `isBusy() == false`. On-device browser acceptance in `tools/gesture-lab/` passed **双指放大** (`pinchpx`, measured **`2.83×`**), **双指缩小** (`pinchpx`, measured **`0.35×`**), **双指滑动** (`twoswipepx`), and single-finger **长按排序** regression (`B, C, A`) over both Serial and LAN `WiFiTcpControl` (`11.6–14.3 ms` command RTT, `releaseall` `5.7 ms`, mid-pinch `cancel` `10.1 ms`). LAN `WiFiHttpControl` verified `v=1.0.0` UDP discovery, `POST /px/.../pinch/...` (`40.5 ms` async / `685.3 ms` `?sync=1`), `POST /px/.../twoswipe/...` (`641.1 ms` `?sync=1`), concurrent `409 Touch busy`, mid-pinch `POST /cancel` (`45.3 ms`), and invalid-span `400`.
+
 ## HID report
 
-The single-finger Digitizers / Touch Screen descriptor uses report ID 1. Each input report has seven bytes: tip switch, contact ID, little-endian X, little-endian Y, and contact count. A lift clears the tip switch and still describes one contact record. GATT carries the report ID separately. One reserved output byte avoids an SDK 3.1.7 zero-length allocation during setup. Two-finger pinch would require a different descriptor.
+The two-finger parallel Digitizers / Touch Screen descriptor uses **Report ID 1** for input and **Report ID 2** for the `Contact Count Maximum` (`0x55`) Feature Report:
+
+- **Input Report (ID 1, 13 bytes — fits inside the default 20-byte ATT Notify payload)**:
+  - Bytes `0..5`: Finger slot 0 (`Tip Switch` 1b + 7b padding, `Contact Identifier` 8b, little-endian `X` 16b `0..32767`, little-endian `Y` 16b `0..32767`).
+  - Bytes `6..11`: Finger slot 1 (same 6-byte layout).
+  - Byte `12`: `Contact Count` (`1` for single-finger frames, `2` for two-finger frames).
+- **Feature Report (ID 2, 1 byte, GATT Report Reference Type `0x03`)**: returns `Contact Count Maximum = 2` so Linux/Android `hid-multitouch` allocates two independent multi-touch slots (`ABS_MT_SLOT 0..1`).
+- **Reserved Output byte (ID 1, 1 byte)**: avoids an AmebaD 3.1.7 zero-length allocation during HID service setup.
+
+A single-finger lift clears `Tip Switch` on slot 0 with `Contact Count = 1`; a simultaneous two-finger lift clears both `Tip Switch` bits with `Contact Count = 2`. GATT carries the report ID via the Report Reference descriptor (`0x2908`).
 
 ## Regression tests
 
-The [host tests](tests/README.md) exercise disconnect and reconnect between sketch calls, interrupted gestures, complete-path validation, timing and pixel mapping.
+The [host tests](tests/README.md) exercise disconnect/reconnect handling, timed waypoint paths, BLE security/readiness/bond/lifecycle state, easing curves and non-blocking `update()`/`cancel()`, and two-finger multi-touch HID descriptors, contact packing, `pinch()`, and `twoFingerSwipe()`. GitHub Actions CI runs `arduino-lint --compliance strict --library-manager submit`, CMake/CTest host tests, Chrome CDP gesture-lab checks, and `arduino-cli` compilation across both AmebaD 3.1.7 and 3.2.0-early.
 
 ## License
 

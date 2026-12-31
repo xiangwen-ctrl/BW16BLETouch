@@ -6,15 +6,18 @@
 #include <gap_conn_le.h>
 #include <gap_storage_le.h>
 #include <profile_client.h>
+#include <math.h>
 #include <string.h>
 
 namespace {
 const uint8_t touchReportId = 1;
+const uint8_t maxContactsReportId = 2;
 uint8_t touchMap[] = {
     0x05, 0x0D,        // Digitizers
     0x09, 0x04,        // Touch Screen
     0xA1, 0x01,        // Application collection
     0x85, touchReportId,
+    // Finger 1 (bytes 0..5)
     0x09, 0x22,        // Finger
     0xA1, 0x02,        // Logical collection
     0x09, 0x42,        // Tip Switch
@@ -22,21 +25,50 @@ uint8_t touchMap[] = {
     0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
     0x75, 0x07, 0x95, 0x01, 0x81, 0x03,  // Padding
     0x09, 0x51,        // Contact Identifier
-    0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x15, 0x00, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
     0x05, 0x01,        // Generic Desktop
     0x09, 0x30, 0x09, 0x31,               // X, Y
     0x15, 0x00, 0x26, 0xFF, 0x7F,         // Logical range 0..32767
     0x75, 0x10, 0x95, 0x02, 0x81, 0x02,   // Two absolute 16-bit values
-    0xC0,              // End Finger
-    0x05, 0x0D, 0x09, 0x54,               // Contact Count
+    0xC0,              // End Finger 1
+    // Finger 2 (bytes 6..11)
+    0x05, 0x0D,        // Digitizers
+    0x09, 0x22,        // Finger
+    0xA1, 0x02,        // Logical collection
+    0x09, 0x42,        // Tip Switch
     0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x75, 0x07, 0x95, 0x01, 0x81, 0x03,  // Padding
+    0x09, 0x51,        // Contact Identifier
+    0x15, 0x00, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x01,        // Generic Desktop
+    0x09, 0x30, 0x09, 0x31,               // X, Y
+    0x15, 0x00, 0x26, 0xFF, 0x7F,         // Logical range 0..32767
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x02,   // Two absolute 16-bit values
+    0xC0,              // End Finger 2
+    // Contact Count (byte 12) + reserved output byte for SDK 3.1.7
+    0x05, 0x0D, 0x09, 0x54,               // Contact Count
+    0x15, 0x00, 0x25, BW16BLETouch::maxContacts,
     0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
     0x91, 0x03,        // One reserved output byte for the SDK's output report
+    // Feature Report (ID 2): Contact Count Maximum = 2
+    0x85, maxContactsReportId,
+    0x09, 0x55,        // Contact Count Maximum
+    0x15, 0x00, 0x25, BW16BLETouch::maxContacts,
+    0x75, 0x08, 0x95, 0x01, 0xB1, 0x02,   // Feature (Data,Var,Abs)
     0xC0               // End Touch Screen
 };
 
 struct Point {
     uint16_t x, y;
+};
+
+struct ContactRecord {
+    bool down;
+    uint8_t id;
+    Point pos;
 };
 
 struct MappedWaypoint {
@@ -70,8 +102,11 @@ struct GestureState {
     BW16BLETouch::Easing easing;
     Point segStart;
     Point segEnd;
+    Point segStart2;
+    Point segEnd2;
     uint16_t segTravelMs;
     uint16_t currentHoldMs;
+    bool twoFinger;
     bool completed;
 };
 
@@ -82,7 +117,8 @@ const unsigned long autoConnRetryMs = 1000;
 const uint8_t autoConnMaxAttempts = 3;
 bool hidInitialized = false;
 bool running = false;
-bool touching = false;
+bool contactDown[BW16BLETouch::maxContacts] = {false, false};
+Point contactPos[BW16BLETouch::maxContacts] = {{0, 0}, {0, 0}};
 uint8_t batteryLevel = 100;
 GestureState gesture = {};
 // The stack reuses slot 0, including when the same bonded peer reconnects.
@@ -126,6 +162,16 @@ void attachTouchCccdObserver() {
     }
 }
 
+void attachMaxContactsFeature() {
+    static BLECharacteristic maxContactsChr(REPORT_CHAR_UUID);
+    maxContactsChr.setProperties(GATT_CHAR_PROP_READ);
+    maxContactsChr.setPermissions(GATT_PERM_READ_ENCRYPTED_REQ);
+    maxContactsChr.setBufferLen(1);
+    maxContactsChr.writeData8(BW16BLETouch::maxContacts);
+    maxContactsChr.setReportRefDescriptor(maxContactsReportId, 0x03);
+    BLEHIDDev.hidService().addCharacteristic(maxContactsChr);
+}
+
 bool registerDisconnectObserver() {
     static T_FUN_CLIENT_CBS callbacks{};
     callbacks.disconnect_cb = onDisconnect;
@@ -134,10 +180,19 @@ bool registerDisconnectObserver() {
     return client_register_spec_client_cb(&id, &callbacks);
 }
 
+bool anyContactDown() {
+    return contactDown[0] || contactDown[1];
+}
+
+void clearContacts() {
+    contactDown[0] = false;
+    contactDown[1] = false;
+}
+
 bool isLinkConnectedRaw() {
-    if (contactEpoch != linkEpoch.load(std::memory_order_acquire)) touching = false;
+    if (contactEpoch != linkEpoch.load(std::memory_order_acquire)) clearContacts();
     if (running && BLE.connected(0)) return true;
-    touching = false;
+    clearContacts();
     return false;
 }
 
@@ -172,6 +227,7 @@ void clearGestureState(bool completed) {
     gesture.count = 0;
     gesture.segIndex = 0;
     gesture.step = 0;
+    gesture.twoFinger = false;
     gesture.completed = completed;
 }
 
@@ -243,7 +299,6 @@ void maybeRequestLowLatency(uint32_t epoch) {
     sendConnParamUpdate(7.5f, 15.0f, 0, 4000);
 }
 uint16_t width = 0, height = 0, rotation = 0;
-Point last = {0, 0};
 
 uint16_t pixelCenter(int32_t coordinate, uint16_t extent) {
     return uint16_t(((2UL * coordinate + 1) * 16384UL) / extent);
@@ -300,15 +355,112 @@ uint16_t interpolateAxis(uint16_t start, uint16_t finish, uint16_t step,
     return uint16_t(value);
 }
 
-bool sendPoint(Point point, bool down, uint32_t epoch) {
-    if (!BW16BLETouch::isConnected() || linkEpoch.load() != epoch) return false;
-    uint8_t report[] = {uint8_t(down), 0, uint8_t(point.x), uint8_t(point.x >> 8),
-                        uint8_t(point.y), uint8_t(point.y >> 8), 1};
+bool sendFrame(const ContactRecord* records, uint8_t count, uint32_t epoch) {
+    if (!records || count == 0 || count > BW16BLETouch::maxContacts) return false;
+    if (!BW16BLETouch::isConnected() || linkEpoch.load(std::memory_order_acquire) != epoch) {
+        return false;
+    }
+    uint8_t report[13] = {};
+    for (uint8_t i = 0; i < count; ++i) {
+        const size_t base = size_t(i) * 6U;
+        report[base + 0] = uint8_t(records[i].down ? 1 : 0);
+        report[base + 1] = records[i].id;
+        report[base + 2] = uint8_t(records[i].pos.x);
+        report[base + 3] = uint8_t(records[i].pos.x >> 8);
+        report[base + 4] = uint8_t(records[i].pos.y);
+        report[base + 5] = uint8_t(records[i].pos.y >> 8);
+    }
+    report[12] = count;
     BLEHIDDev.inputReport(touchReportId, report, sizeof(report));
-    last = point;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (records[i].id < BW16BLETouch::maxContacts) {
+            contactDown[records[i].id] = records[i].down;
+            contactPos[records[i].id] = records[i].pos;
+        }
+    }
     contactEpoch = epoch;
-    touching = down;
-    return linkEpoch.load() == epoch;
+    return linkEpoch.load(std::memory_order_acquire) == epoch;
+}
+
+bool sendPoint(Point point, bool down, uint32_t epoch) {
+    const ContactRecord rec = {down, 0, point};
+    return sendFrame(&rec, 1, epoch);
+}
+
+bool sendDualPoints(Point p0, Point p1, bool down, uint32_t epoch) {
+    const ContactRecord recs[2] = {
+        {down, 0, p0},
+        {down, 1, p1}
+    };
+    return sendFrame(recs, 2, epoch);
+}
+
+bool releaseActiveContacts(uint32_t epoch) {
+    ContactRecord recs[BW16BLETouch::maxContacts];
+    uint8_t count = 0;
+    for (uint8_t id = 0; id < BW16BLETouch::maxContacts; ++id) {
+        if (contactDown[id]) {
+            recs[count++] = {false, id, contactPos[id]};
+        }
+    }
+    if (count == 0) return false;
+    return sendFrame(recs, count, epoch);
+}
+
+int32_t roundDouble(double v) {
+    return int32_t(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+bool computePinchEndpoints(int32_t centerX, int32_t centerY,
+                           int32_t startSpan, int32_t endSpan,
+                           BW16BLETouch::Units units,
+                           Point& aStart, Point& aEnd, Point& bStart, Point& bEnd) {
+    if (centerX < 0 || centerY < 0 || startSpan <= 0 || endSpan <= 0 ||
+        startSpan > 65536 || endSpan > 65536) return false;
+    const int32_t sHalf0 = startSpan / 2;
+    const int32_t sHalf1 = startSpan - sHalf0;
+    const int32_t eHalf0 = endSpan / 2;
+    const int32_t eHalf1 = endSpan - eHalf0;
+    return mapPoint(centerX - sHalf0, centerY, units, aStart) &&
+           mapPoint(centerX - eHalf0, centerY, units, aEnd) &&
+           mapPoint(centerX + sHalf1, centerY, units, bStart) &&
+           mapPoint(centerX + eHalf1, centerY, units, bEnd);
+}
+
+bool computeTwoFingerSwipeEndpoints(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                    int32_t fingerSpan, BW16BLETouch::Units units,
+                                    Point& aStart, Point& aEnd, Point& bStart, Point& bEnd) {
+    if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0 || fingerSpan <= 0 || fingerSpan > 65536) {
+        return false;
+    }
+    const int32_t dx = x2 - x1;
+    const int32_t dy = y2 - y1;
+    const int32_t half0 = fingerSpan / 2;
+    const int32_t half1 = fingerSpan - half0;
+    int32_t off0X = 0, off0Y = 0, off1X = 0, off1Y = 0;
+    if (dx == 0) {
+        // Vertical swipe (or stationary): space fingers horizontally.
+        off0X = -half0;
+        off1X = half1;
+    } else if (dy == 0) {
+        // Horizontal swipe: space fingers vertically.
+        off0Y = -half0;
+        off1Y = half1;
+    } else {
+        // Diagonal swipe: space fingers perpendicular to (dx, dy).
+        const double len = sqrt(double(dx) * double(dx) + double(dy) * double(dy));
+        const double nx = -double(dy) / len;
+        const double ny = double(dx) / len;
+        const double half = double(fingerSpan) * 0.5;
+        off0X = roundDouble(-nx * half);
+        off0Y = roundDouble(-ny * half);
+        off1X = roundDouble(nx * half);
+        off1Y = roundDouble(ny * half);
+    }
+    return mapPoint(x1 + off0X, y1 + off0Y, units, aStart) &&
+           mapPoint(x2 + off0X, y2 + off0Y, units, aEnd) &&
+           mapPoint(x1 + off1X, y1 + off1Y, units, bStart) &&
+           mapPoint(x2 + off1X, y2 + off1Y, units, bEnd);
 }
 
 bool fetchWaypoint(size_t index, MappedWaypoint& out) {
@@ -341,7 +493,9 @@ bool beginNextSegmentOrRelease(unsigned long now) {
         gesture.phase = GesturePhase::Moving;
         return true;
     }
-    const bool ok = sendPoint(gesture.segEnd, false, gesture.epoch);
+    const bool ok = gesture.twoFinger
+                        ? sendDualPoints(gesture.segEnd, gesture.segEnd2, false, gesture.epoch)
+                        : sendPoint(gesture.segEnd, false, gesture.epoch);
     clearGestureState(ok);
     return false;
 }
@@ -378,7 +532,7 @@ bool startPathInternal(const BW16BLETouch::PathPoint* points, size_t count,
                        BW16BLETouch::Easing easing, bool allowExternal) {
     const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
     if (!points || count < 2 || !stepsPerSegment || !isValidEasing(easing) ||
-        !BW16BLETouch::isConnected() || touching || isGestureActiveRaw() ||
+        !BW16BLETouch::isConnected() || anyContactDown() || isGestureActiveRaw() ||
         points[0].travelMs != 0) return false;
     if (!allowExternal && count > BW16BLETouch::maxAsyncPathPoints) return false;
 
@@ -410,11 +564,40 @@ bool startPathInternal(const BW16BLETouch::PathPoint* points, size_t count,
     gesture.segEnd = first;
     gesture.segTravelMs = 0;
     gesture.currentHoldMs = points[0].holdMs;
+    gesture.twoFinger = false;
     gesture.completed = false;
 
     if (gesture.currentHoldMs == 0) {
         beginNextSegmentOrRelease(now);
     }
+    return true;
+}
+
+bool startTwoFingerLinearInternal(Point aStart, Point aEnd, Point bStart, Point bEnd,
+                                  uint16_t durationMs, uint16_t steps,
+                                  BW16BLETouch::Easing easing) {
+    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
+    if (!steps || durationMs < steps || !isValidEasing(easing) ||
+        !BW16BLETouch::isConnected() || anyContactDown() || isGestureActiveRaw()) {
+        return false;
+    }
+    if (!sendDualPoints(aStart, bStart, true, epoch)) return false;
+    clearGestureState(false);
+    gesture.phase = GesturePhase::Moving;
+    gesture.epoch = epoch;
+    gesture.stageStartMs = millis();
+    gesture.count = 2;
+    gesture.segIndex = 1;
+    gesture.stepsPerSegment = steps;
+    gesture.step = 1;
+    gesture.easing = easing;
+    gesture.segStart = aStart;
+    gesture.segEnd = aEnd;
+    gesture.segStart2 = bStart;
+    gesture.segEnd2 = bEnd;
+    gesture.segTravelMs = durationMs;
+    gesture.currentHoldMs = 0;
+    gesture.twoFinger = true;
     return true;
 }
 
@@ -445,7 +628,19 @@ bool stepGesture(unsigned long now) {
                     interpolateAxis(gesture.segStart.y, gesture.segEnd.y, targetStep,
                                     gesture.stepsPerSegment, gesture.easing)
                 };
-                if (!sendPoint(next, true, gesture.epoch)) {
+                bool sent = false;
+                if (gesture.twoFinger) {
+                    const Point next2 = {
+                        interpolateAxis(gesture.segStart2.x, gesture.segEnd2.x, targetStep,
+                                        gesture.stepsPerSegment, gesture.easing),
+                        interpolateAxis(gesture.segStart2.y, gesture.segEnd2.y, targetStep,
+                                        gesture.stepsPerSegment, gesture.easing)
+                    };
+                    sent = sendDualPoints(next, next2, true, gesture.epoch);
+                } else {
+                    sent = sendPoint(next, true, gesture.epoch);
+                }
+                if (!sent) {
                     clearGestureState(false);
                     return false;
                 }
@@ -528,6 +723,7 @@ bool runBlockingGesture() {
 }
 } // namespace
 
+constexpr uint8_t BW16BLETouch::maxContacts;
 constexpr size_t BW16BLETouch::maxAsyncPathPoints;
 
 bool BW16BLETouch::begin(const char* name, const char* manufacturer) {
@@ -544,6 +740,7 @@ bool BW16BLETouch::begin(const char* name, const char* manufacturer) {
         BLEHIDDev.setHidInfo(0x0111, 0x00, 0x03); // RemoteWake | NormallyConnectable
         BLEHIDDev.setReportMap(touchMap, sizeof(touchMap));
         attachTouchCccdObserver();
+        attachMaxContactsFeature();
         hidInitialized = true;
     }
     BLEHIDDev.setModelString(name);
@@ -642,8 +839,8 @@ bool BW16BLETouch::clearBonds() {
     if (!running) return false;
     clearGestureState(false);
     if (isLinkConnectedRaw()) {
-        if (touching) {
-            release();
+        if (anyContactDown()) {
+            releaseActiveContacts(contactEpoch);
             delay(60);
         }
         if (BLE.configConnection()->disconnect(0)) {
@@ -651,7 +848,7 @@ bool BW16BLETouch::clearBonds() {
             while (BLE.connected(0) && millis() - start < 1000) delay(10);
         }
     }
-    touching = false;
+    clearContacts();
     resetLinkTracking();
     le_bond_clear_all_keys();
     return le_get_bond_dev_num() == 0;
@@ -661,8 +858,8 @@ void BW16BLETouch::end() {
     if (!running) return;
     clearGestureState(false);
     if (isLinkConnectedRaw()) {
-        if (touching) {
-            release();
+        if (anyContactDown()) {
+            releaseActiveContacts(contactEpoch);
             delay(60);
         }
         if (BLE.configConnection()->disconnect(0)) {
@@ -671,12 +868,14 @@ void BW16BLETouch::end() {
         }
     }
     BLE.deinit(); // Includes BLE.end().
-    touching = running = false;
+    clearContacts();
+    running = false;
     resetLinkTracking();
 }
 
 bool BW16BLETouch::setScreenResolution(uint16_t w, uint16_t h) {
-    if (!w || !h || w > 32768 || h > 32768 || (isConnected() && touching) || isGestureActiveRaw()) {
+    if (!w || !h || w > 32768 || h > 32768 || (isConnected() && anyContactDown()) ||
+        isGestureActiveRaw()) {
         return false;
     }
     width = w;
@@ -686,40 +885,94 @@ bool BW16BLETouch::setScreenResolution(uint16_t w, uint16_t h) {
 
 bool BW16BLETouch::setRotation(uint16_t degrees) {
     if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) return false;
-    if ((isConnected() && touching) || isGestureActiveRaw()) return false;
+    if ((isConnected() && anyContactDown()) || isGestureActiveRaw()) return false;
     rotation = degrees;
     return true;
 }
 
 bool BW16BLETouch::press(int32_t x, int32_t y, Units units) {
-    const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
-    Point p;
-    return isConnected() && !touching && !isGestureActiveRaw() &&
-           mapPoint(x, y, units, p) && sendPoint(p, true, epoch);
+    return pressFinger(0, x, y, units);
 }
 
 bool BW16BLETouch::moveTo(int32_t x, int32_t y, Units units) {
-    Point p;
-    return isConnected() && touching && !isGestureActiveRaw() &&
-           mapPoint(x, y, units, p) && sendPoint(p, true, contactEpoch);
+    return moveFinger(0, x, y, units);
 }
 
 bool BW16BLETouch::release() {
-    return isConnected() && touching && !isGestureActiveRaw() &&
-           sendPoint(last, false, contactEpoch);
+    return releaseFinger(0);
+}
+
+bool BW16BLETouch::pressFinger(uint8_t fingerId, int32_t x, int32_t y, Units units) {
+    if (fingerId >= maxContacts) return false;
+    const uint32_t currentEpoch = linkEpoch.load(std::memory_order_acquire);
+    Point p;
+    if (!isConnected() || contactDown[fingerId] || isGestureActiveRaw() ||
+        !mapPoint(x, y, units, p)) {
+        return false;
+    }
+    const uint8_t other = uint8_t(1U - fingerId);
+    const uint32_t epoch = contactDown[other] ? contactEpoch : currentEpoch;
+    if (contactDown[other]) {
+        const ContactRecord recs[2] = {
+            {true, 0, fingerId == 0 ? p : contactPos[0]},
+            {true, 1, fingerId == 1 ? p : contactPos[1]}
+        };
+        return sendFrame(recs, 2, epoch);
+    }
+    const ContactRecord rec = {true, fingerId, p};
+    return sendFrame(&rec, 1, epoch);
+}
+
+bool BW16BLETouch::moveFinger(uint8_t fingerId, int32_t x, int32_t y, Units units) {
+    if (fingerId >= maxContacts) return false;
+    Point p;
+    if (!isConnected() || !contactDown[fingerId] || isGestureActiveRaw() ||
+        !mapPoint(x, y, units, p)) {
+        return false;
+    }
+    const uint8_t other = uint8_t(1U - fingerId);
+    if (contactDown[other]) {
+        const ContactRecord recs[2] = {
+            {true, 0, fingerId == 0 ? p : contactPos[0]},
+            {true, 1, fingerId == 1 ? p : contactPos[1]}
+        };
+        return sendFrame(recs, 2, contactEpoch);
+    }
+    const ContactRecord rec = {true, fingerId, p};
+    return sendFrame(&rec, 1, contactEpoch);
+}
+
+bool BW16BLETouch::releaseFinger(uint8_t fingerId) {
+    if (fingerId >= maxContacts) return false;
+    if (!isConnected() || !contactDown[fingerId] || isGestureActiveRaw()) return false;
+    const uint8_t other = uint8_t(1U - fingerId);
+    if (contactDown[other]) {
+        const ContactRecord recs[2] = {
+            {fingerId != 0, 0, contactPos[0]},
+            {fingerId != 1, 1, contactPos[1]}
+        };
+        return sendFrame(recs, 2, contactEpoch);
+    }
+    const ContactRecord rec = {false, fingerId, contactPos[fingerId]};
+    return sendFrame(&rec, 1, contactEpoch);
+}
+
+bool BW16BLETouch::releaseAll() {
+    if (!isConnected() || !anyContactDown() || isGestureActiveRaw()) return false;
+    return releaseActiveContacts(contactEpoch);
 }
 
 bool BW16BLETouch::startTap(int32_t x, int32_t y, uint16_t holdMs, Units units) {
     const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
     Point p;
-    return isConnected() && !touching && !isGestureActiveRaw() &&
+    return isConnected() && !anyContactDown() && !isGestureActiveRaw() &&
            mapPoint(x, y, units, p) && startSingleHoldInternal(p, holdMs, epoch);
 }
 
 bool BW16BLETouch::startDoubleTap(int32_t x, int32_t y, uint16_t intervalMs, Units units) {
     const uint32_t epoch = linkEpoch.load(std::memory_order_acquire);
     Point p;
-    return isConnected() && !touching && !isGestureActiveRaw() &&
+    return isConnected() && !anyContactDown() && !isGestureActiveRaw() &&
            mapPoint(x, y, units, p) && startDoubleTapInternal(p, intervalMs, epoch);
 }
 
@@ -747,6 +1000,29 @@ bool BW16BLETouch::startSwipePath(const PathPoint* points, size_t count,
     return startPathInternal(points, count, stepsPerSegment, units, easing, false);
 }
 
+bool BW16BLETouch::startPinch(int32_t centerX, int32_t centerY,
+                              int32_t startSpan, int32_t endSpan,
+                              uint16_t durationMs, uint16_t steps,
+                              Units units, Easing easing) {
+    Point aStart, aEnd, bStart, bEnd;
+    if (!computePinchEndpoints(centerX, centerY, startSpan, endSpan, units,
+                               aStart, aEnd, bStart, bEnd)) {
+        return false;
+    }
+    return startTwoFingerLinearInternal(aStart, aEnd, bStart, bEnd, durationMs, steps, easing);
+}
+
+bool BW16BLETouch::startTwoFingerSwipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                       int32_t fingerSpan, uint16_t durationMs,
+                                       uint16_t steps, Units units, Easing easing) {
+    Point aStart, aEnd, bStart, bEnd;
+    if (!computeTwoFingerSwipeEndpoints(x1, y1, x2, y2, fingerSpan, units,
+                                        aStart, aEnd, bStart, bEnd)) {
+        return false;
+    }
+    return startTwoFingerLinearInternal(aStart, aEnd, bStart, bEnd, durationMs, steps, easing);
+}
+
 bool BW16BLETouch::update() {
     isConnected();
     return stepGesture(millis());
@@ -754,8 +1030,8 @@ bool BW16BLETouch::update() {
 
 bool BW16BLETouch::cancel() {
     if (!isGestureActiveRaw()) return false;
-    if (touching) {
-        sendPoint(last, false, contactEpoch);
+    if (anyContactDown()) {
+        releaseActiveContacts(contactEpoch);
     }
     clearGestureState(false);
     return true;
@@ -792,5 +1068,18 @@ bool BW16BLETouch::longPressDrag(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
 bool BW16BLETouch::swipePath(const PathPoint* points, size_t count,
                              uint16_t stepsPerSegment, Units units, Easing easing) {
     return startPathInternal(points, count, stepsPerSegment, units, easing, true) &&
+           runBlockingGesture();
+}
+
+bool BW16BLETouch::pinch(int32_t centerX, int32_t centerY, int32_t startSpan, int32_t endSpan,
+                         uint16_t durationMs, uint16_t steps, Units units, Easing easing) {
+    return startPinch(centerX, centerY, startSpan, endSpan, durationMs, steps, units, easing) &&
+           runBlockingGesture();
+}
+
+bool BW16BLETouch::twoFingerSwipe(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                                  int32_t fingerSpan, uint16_t durationMs, uint16_t steps,
+                                  Units units, Easing easing) {
+    return startTwoFingerSwipe(x1, y1, x2, y2, fingerSpan, durationMs, steps, units, easing) &&
            runBlockingGesture();
 }
